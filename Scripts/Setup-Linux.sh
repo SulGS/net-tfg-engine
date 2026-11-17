@@ -84,6 +84,15 @@ if ! python3 -c "import zstandard" 2>/dev/null; then
     }
 fi
 
+# It also BC7-encodes the .glb textures, with etcpak (numpy + Pillow to decode and build the mips). All required.
+if ! python3 -c "import numpy, PIL, etcpak" 2>/dev/null; then
+    echo ">>> Installing Python 'numpy', 'pillow' and 'etcpak' for the asset packager's texture compression..."
+    python3 -m pip install --user numpy pillow etcpak || {
+        echo "!!! Could not install 'numpy', 'pillow' and 'etcpak'. Install them manually (pip install etcpak numpy pillow) and rerun."
+        exit 1
+    }
+fi
+
 # Generate makefiles
 echo ">>> Generating makefiles..."
 "$PREMAKE" --cc=clang --arch="$ARCH" --file=Build.lua gmake2

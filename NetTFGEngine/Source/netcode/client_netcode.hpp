@@ -71,12 +71,18 @@ public:
 
 		if (!(gameLogic->CompareStateWithDeltas(snapshot.state, deltas)))
 		{
-			needsCorrection = true;
+			// Only a difference the local prediction depends on is worth re-running the predicted frames for (see
+			// IDeltaHandler::NeedsResimulation); float noise and other players' ships are just patched in below.
+			needsCorrection = gameLogic->PredictionNeedsResimulation(snapshot.state, deltas, localPlayerId);
 			// Before the deltas overwrite the prediction: which field it got wrong (the first one per log window).
-			if (reconcileStats_.firstMismatch.empty()) {
+			if (needsCorrection && reconcileStats_.firstMismatch.empty()) {
 				reconcileStats_.firstMismatch = gameLogic->DescribeDeltaMismatch(snapshot.state, deltas);
 				reconcileStats_.firstMismatchFrame = deltaFrame;
 			}
+			if (!needsCorrection)
+				reconcileStats_.patched++;
+			// Always: the confirmed snapshot is the server's state (what other ships are drawn from, and where any later
+			// re-simulation starts).
 			gameLogic->ApplyDeltasToGameState(snapshot.state, deltas);
 		}
 
@@ -216,6 +222,7 @@ private:
 	struct ReconcileStats {
 		int serverFrames = 0;
 		int reconciled = 0;
+		int patched = 0;   // differed, but not enough to re-simulate (deltas applied to the confirmed snapshot only)
 		int maxRollback = 0;
 		std::string firstMismatch;
 		int firstMismatchFrame = -1;
@@ -233,6 +240,7 @@ private:
 			auto line = Debug::Info("ClientNetcode");
 			line << "[CLIENT] Reconciled " << reconcileStats_.reconciled << "/" << reconcileStats_.serverFrames
 				<< " server frames (" << (100 * reconcileStats_.reconciled / reconcileStats_.serverFrames) << " %)"
+				<< " | Patched without resim: " << reconcileStats_.patched
 				<< " | Max rollback: " << reconcileStats_.maxRollback << " frames";
 			if (!reconcileStats_.firstMismatch.empty())
 				line << " | First mismatch at frame " << reconcileStats_.firstMismatchFrame << ": " << reconcileStats_.firstMismatch;

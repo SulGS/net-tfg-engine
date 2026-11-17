@@ -3,6 +3,7 @@
 #include "ecs/ecs_common.hpp"
 #include "GameState.hpp"
 #include "Deltas.hpp"
+#include <cmath>
 #include <cstring>
 #include <cstdio>
 #include <string>
@@ -69,6 +70,43 @@ public:
 		AsteroidShooterGameState gs = *reinterpret_cast<const AsteroidShooterGameState*>(currentState.data);
 
 		return FindMismatch(gpd, gs, nullptr);
+	}
+
+	// Re-simulate only when the LOCAL ship is off by more than float noise, or a shared field (countdown) differs. Other
+	// players' ships are drawn at server time (AsteroidShooterGameRenderer::Interpolate) and nothing in the client's
+	// simulation reads them (bullets spawn from server events at the event's position; collisions run on the server), so
+	// re-running the predicted frames for them only cost CPU: that was most of the reconciliations, since their inputs
+	// arrive a round trip late. The deltas still go into the confirmed snapshot, which stays the server's truth; the
+	// predicted frames after it keep their small error until the next delta compares them (and re-simulates if it grew).
+	static constexpr float kPosTolerance = 1e-3f;      // world units
+	static constexpr float kRotTolerance = 1e-2f;      // degrees
+	static constexpr float kVelTolerance = 1e-4f;      // world units per tick
+	static constexpr float kAngVelTolerance = 1e-3f;   // degrees per tick
+
+	bool NeedsResimulation(const DeltaStateBlob& delta, const GameStateBlob& predictedState, int localPlayerId) override
+	{
+		const GamePositionsDelta& gpd = *reinterpret_cast<const GamePositionsDelta*>(delta.data);
+		const AsteroidShooterGameState& gs = *reinterpret_cast<const AsteroidShooterGameState*>(predictedState.data);
+
+		if (gs.startCountdownTicks != gpd.startCountdownTicks || gs.startWaitingForPlayers != gpd.startWaitingForPlayers)
+			return true;
+
+		// Unknown local player (spectator, offline): keep the exact rule.
+		if (localPlayerId < 0 || localPlayerId >= NUM_PLAYERS)
+			return !FindMismatch(gpd, gs, nullptr);
+
+		const int i = localPlayerId;
+		auto off = [](float a, float b, float tol) { return !(std::fabs(a - b) <= tol); };   // NaN counts as off
+		return off(gs.posX[i], gpd.posX[i], kPosTolerance)
+			|| off(gs.posY[i], gpd.posY[i], kPosTolerance)
+			|| off(std::remainder(gs.rot[i] - gpd.rot[i], 360.0f), 0.0f, kRotTolerance)
+			|| off(gs.velX[i], gpd.velX[i], kVelTolerance)
+			|| off(gs.velY[i], gpd.velY[i], kVelTolerance)
+			|| off(gs.angularVel[i], gpd.angularVel[i], kAngVelTolerance)
+			|| gs.dashTicks[i] != gpd.dashTicks[i]
+			|| gs.dashCooldown[i] != gpd.dashCooldown[i]
+			|| gs.shieldTicks[i] != gpd.shieldTicks[i]
+			|| gs.shieldCooldown[i] != gpd.shieldCooldown[i];
 	}
 
 	// First field where the predicted state differs from the server's, described into *what (if given): field, player,

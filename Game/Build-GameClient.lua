@@ -62,7 +62,8 @@ project "GameClient"
       }
 
       postbuildcommands {
-         '[ -d "Assets" ] && python3 "../AssetsPackager.py" "Assets" "%{cfg.targetdir}" || true'
+         -- No Assets folder: nothing to pack. A packager failure (e.g. etcpak missing) fails the build.
+         'if [ -d "Assets" ]; then python3 "../AssetsPackager.py" "Assets" "%{cfg.targetdir}"; fi'
       }
 
    -- Debug

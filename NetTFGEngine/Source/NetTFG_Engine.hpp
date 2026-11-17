@@ -498,8 +498,6 @@ private:
 
         Debug::Info("NetTFG_Engine") << "Setting up client " << id << "...\n";
 
-        if (client->keepAssetsResident)
-            AssetManager::instance().setKeepResident(client->binName, true);
         AssetManager::instance().loadBin(client->binName);
         StartPrefetch(*client);
 

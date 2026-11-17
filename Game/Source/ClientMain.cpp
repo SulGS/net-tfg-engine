@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
 		style.sceneBuildLabel = "Construyendo el escenario";
 		style.renderSetupLabel = "Iniciando el renderizado";
 		style.interfaceSetupLabel = "Preparando la interfaz";
-		style.backgroundColor = glm::vec4(0.0f, 0.0f, 0.03f, 1.0f);
+		style.backgroundColor = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
 		style.barFillColor = glm::vec4(1.0f, 0.42f, 0.08f, 1.0f);   // lava orange
 		SetLoadingScreenStyle(style);
 	}
@@ -84,9 +84,8 @@ int main(int argc, char** argv) {
 
 
 	OnlineClient* onlineClient = new OnlineClient(std::move(gameLogic), std::move(gameRenderer), "online_level.bin");
-	// Alpha test 2026-11-11: every match decoded and uploaded the level again (7-17 s median). Kept loaded after the
-	// first match, and the big meshes' CPU work starts while the player still waits in the lobby.
-	onlineClient->keepAssetsResident = true;
+	// The big meshes' CPU work starts while the player still waits in the lobby (alpha test 2026-11-11: decoding and
+	// uploading the level took 7-17 s median per match). The level is still released when the match is left.
 	onlineClient->prefetchMeshes = { "tile.glb", "pilar.glb", "ship_low.glb", "lava.glb", "laser_beam.glb", GLOW_VOLUME_MESH };
 	engine.RegisterClient(1, onlineClient);
 

@@ -20,7 +20,6 @@
 #include <mutex>
 #include <future>
 #include <thread>
-#include <set>
 #include <chrono>
 #include "Utils/Debug/Debug.hpp"
 
@@ -181,11 +180,6 @@ public:
         auto itBin = binNameToId.find(binFile);
         if (itBin == binNameToId.end()) return;
 
-        if (residentBins_.count(binFile)) {
-            Debug::Info("AssetManager") << "Kept resident bin loaded: " << binFile << "\n";
-            return;
-        }
-
         uint32_t binId = itBin->second;
 
         // Remove all assets referencing this bin
@@ -215,6 +209,18 @@ public:
 
                 typeMap.erase(key);
             }
+        }
+
+        // Prefetches nobody picked up (the scene was left before using them, e.g. the lobby before a match): their
+        // decoded CPU data would otherwise stay in pending_ until a later load of the same asset. A worker still busy
+        // on one keeps its own promise alive and simply finishes into nothing.
+        for (auto it = pending_.begin(); it != pending_.end();)
+        {
+            auto itIndex = assetIndex.find(it->first.second);
+            if (itIndex != assetIndex.end() && itIndex->second.binId == binId)
+                it = pending_.erase(it);
+            else
+                ++it;
         }
 
         // swap with an empty vector to actually release the buffer's capacity (clear() alone doesn't).
@@ -356,10 +362,6 @@ public:
         assert(entry.refCount > 0);
         --entry.refCount;
 
-        // A resident bin's assets stay loaded at zero references, so the next match finds them ready.
-        if (entry.refCount == 0 && entry.binId < bins.size() && residentBins_.count(bins[entry.binId].name))
-            return;
-
         if (entry.refCount == 0)
         {
             destroy<Handle>(std::any_cast<Handle>(entry.handle));
@@ -499,21 +501,6 @@ public:
         for (const auto& [key, future] : pending_)
             if (future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) ++count;
         return count;
-    }
-
-    // Resident bins are never unloaded and their assets stay loaded at zero references: the next scene that uses them
-    // (e.g. the next match) finds them ready instead of decoding and uploading everything again.
-    void setKeepResident(const std::string& binFile, bool keep)
-    {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (keep) residentBins_.insert(binFile);
-        else residentBins_.erase(binFile);
-    }
-
-    bool isResident(const std::string& binFile) const
-    {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        return residentBins_.count(binFile) != 0;
     }
 
     void setAssetIndex(const std::unordered_map<AssetID, AssetLocation>& idx)
@@ -669,8 +656,6 @@ private:
     };
     // Prefetches not yet picked up by loadAsset: the worker's result (a Prepared, or empty on failure).
     std::unordered_map<std::pair<std::type_index, AssetID>, std::shared_future<std::any>, PendingKeyHash> pending_;
-
-    std::set<std::string> residentBins_;
 
     template<typename Handle>
     void destroy(Handle h)

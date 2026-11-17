@@ -4,6 +4,7 @@ Binaries/
 vcpkg_installed/
 include/
 Instalador/
+__pycache__/
 
 # Files
 *.vcxproj

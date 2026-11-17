@@ -436,10 +436,8 @@ private:
         {
 			HashPacket packet = net_.ParseHashPacket(data, len);
 
-			GameStateBlob state = server_.GetStateAtFrame(packet.frame);
 			uint8_t computedHash[SHA256_DIGEST_LENGTH];
-
-			server_.GetGameLogic()->HashState(state, computedHash);
+			server_.GetHashAtFrame(packet.frame, computedHash);
 
 			bool match = (std::memcmp(packet.hash, computedHash, SHA256_DIGEST_LENGTH) == 0);
 

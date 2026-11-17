@@ -6,17 +6,20 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # Toolchain + what vcpkg ports need to build (system cmake/ninja: vcpkg has no prebuilt ones for ARM),
 # X11/Wayland/GL headers for glfw3/glew, ALSA/PulseAudio so openal-soft gets real audio backends,
-# python3-zstandard for AssetsPackager.py, uuid-dev for building premake.
+# python3-zstandard/numpy/pil (+ etcpak from pip, below) for AssetsPackager.py, uuid-dev for building premake.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential clang lld git curl ca-certificates zip unzip tar pkg-config \
         cmake ninja-build autoconf autoconf-archive automake libtool perl bison flex \
-        python3 python3-zstandard \
+        python3 python3-zstandard python3-numpy python3-pil python3-pip python3-dev \
         libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libxmu-dev \
         libxkbcommon-dev libwayland-dev wayland-protocols \
         libgl-dev libglu1-mesa-dev libegl-dev \
         libasound2-dev libpulse-dev \
         uuid-dev \
     && rm -rf /var/lib/apt/lists/*
+
+# etcpak (BC7 encoder for the .glb textures) isn't packaged by Ubuntu; 24.04's system Python needs the override.
+RUN python3 -m pip install --break-system-packages etcpak
 
 ENV VCPKG_FORCE_SYSTEM_BINARIES=1
 

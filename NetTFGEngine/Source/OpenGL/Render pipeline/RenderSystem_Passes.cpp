@@ -33,6 +33,8 @@ namespace {
 // Drawn in any order the result is the same (opaque, depth test LESS, no blending), but the ground planes under the
 // tiles (lava, water) were shaded in full, point light shadows (PCSS) and all, and then covered. Key = distance to
 // the far side of the bounding sphere: large meshes such as those planes go last; no bounds = last.
+// Meshes whose bounding sphere is outside the camera frustum are left out (GBufferPass and ShadingPass cull with the
+// same frustum, so the depth reuse still sees the same set).
 struct OpaqueDraw {
     Entity entity;
     MeshComponent* meshC;
@@ -41,14 +43,16 @@ struct OpaqueDraw {
 };
 
 void GatherOpaqueNearestFirst(EntityManager::Query<MeshComponent, Transform>& meshQuery, const glm::vec3& cameraPos,
-    std::vector<OpaqueDraw>& out)
+    const ViewFrustum& frustum, std::vector<OpaqueDraw>& out)
 {
     out.clear();
     for (auto [entity, meshC, transform] : meshQuery) {
         if (!meshC->enabled || !meshC->mesh || meshC->additive) continue;
         glm::vec3 c;
         float r;
-        const float key = meshC->mesh->worldBoundingSphere(transform->getModelMatrix(), c, r)
+        const bool bounded = meshC->mesh->worldBoundingSphere(transform->getModelMatrix(), c, r);
+        if (bounded && !frustum.SphereVisible(c, r)) continue;
+        const float key = bounded
             ? glm::length(c - cameraPos) + r
             : std::numeric_limits<float>::max();
         out.push_back(OpaqueDraw{ entity, meshC, transform, key });
@@ -83,7 +87,7 @@ void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& m
     m_currModels.clear();
 
     static std::vector<OpaqueDraw> draws; // render thread only; kept to reuse its capacity
-    GatherOpaqueNearestFirst(meshQuery, glm::vec3(glm::inverse(view)[3]), draws);
+    GatherOpaqueNearestFirst(meshQuery, glm::vec3(glm::inverse(view)[3]), ViewFrustum(viewProjection), draws);
     for (const OpaqueDraw& d : draws) {
         const Entity entity = d.entity;
         MeshComponent* meshC = d.meshC;
@@ -374,23 +378,8 @@ void RenderSystem::ShadowPass(EntityManager& em, EntityManager::Query<MeshCompon
     // and every slot costs its PCSS sampling in ShadingPass plus a 6-face render here.
     // Lights that opt out, or light nothing this frame (a bolt's light ramps in from 0), never get one; a light without
     // a slot is simply unshadowed (GetShadowFactor returns 1).
-    glm::vec4 planes[6];
-    {
-        const glm::mat4& m = viewProjection;
-        const glm::vec4 r0(m[0][0], m[1][0], m[2][0], m[3][0]);
-        const glm::vec4 r1(m[0][1], m[1][1], m[2][1], m[3][1]);
-        const glm::vec4 r2(m[0][2], m[1][2], m[2][2], m[3][2]);
-        const glm::vec4 r3(m[0][3], m[1][3], m[2][3], m[3][3]);
-        planes[0] = r3 + r0; planes[1] = r3 - r0;
-        planes[2] = r3 + r1; planes[3] = r3 - r1;
-        planes[4] = r3 + r2; planes[5] = r3 - r2;
-        for (glm::vec4& pl : planes) pl /= std::max(glm::length(glm::vec3(pl)), 1e-6f);
-    }
-    auto sphereVisible = [&](const glm::vec3& c, float r) {
-        for (const glm::vec4& pl : planes)
-            if (glm::dot(glm::vec3(pl), c) + pl.w < -r) return false;
-        return true;
-    };
+    const ViewFrustum frustum(viewProjection);
+    auto sphereVisible = [&](const glm::vec3& c, float r) { return frustum.SphereVisible(c, r); };
 
     struct Candidate { int lightBufIdx; const PointLightComponent* light; glm::vec3 pos; float dist2; };
     std::vector<Candidate> candidates;
@@ -538,6 +527,18 @@ void RenderSystem::DirShadowPass(EntityManager::Query<MeshComponent, Transform>&
     const GLint locLightSpace = glGetUniformLocation(m_dirShadowShader, "uLightSpaceMatrix");
     const GLint locModel = glGetUniformLocation(m_dirShadowShader, "uModel");
 
+    // Casters gathered once (model + world bounding sphere); each cascade then draws only those inside its box.
+    struct DirCaster { const Mesh* mesh; glm::mat4 model; glm::vec3 center; float radius; bool bounded; };
+    static std::vector<DirCaster> casters;   // render thread only; capacity reused
+    casters.clear();
+    for (auto [entity, meshC, xf] : meshQuery) {
+        if (!meshC->enabled || !meshC->mesh || !meshC->castShadows || meshC->additive) continue;
+        if (probeCapture && !meshC->reflectionProbeVisible) continue;
+        DirCaster c{ meshC->mesh.get(), xf->getModelMatrix(), glm::vec3(0.0f), 0.0f, false };
+        c.bounded = meshC->mesh->worldBoundingSphere(c.model, c.center, c.radius);
+        casters.push_back(c);
+    }
+
     float sliceNear = cameraNear;
     for (int c = 0; c < cascades; c++) {
         const float t = float(c + 1) / float(cascades);
@@ -578,11 +579,16 @@ void RenderSystem::DirShadowPass(EntityManager::Query<MeshComponent, Transform>&
         glClear(GL_DEPTH_BUFFER_BIT);
         glUniformMatrix4fv(locLightSpace, 1, GL_FALSE, glm::value_ptr(lightSpace));
 
-        for (auto [entity, meshC, xf] : meshQuery) {
-            if (!meshC->enabled || !meshC->mesh || !meshC->castShadows || meshC->additive) continue;
-            if (probeCapture && !meshC->reflectionProbeVisible) continue;
-            glUniformMatrix4fv(locModel, 1, GL_FALSE, glm::value_ptr(xf->getModelMatrix()));
-            meshC->mesh->drawDepthOnly(glm::mat4(1.0f), m_dirShadowShader);
+        for (const DirCaster& c : casters) {
+            // Outside the cascade's ortho box: beside it (x/y) or beyond its far side. Not on the near side: depth
+            // clamp keeps casters between the light and the near plane, and those still shadow the slice.
+            if (c.bounded) {
+                const glm::vec3 v = glm::vec3(lightView * glm::vec4(c.center, 1.0f));
+                const float reach = radius + c.radius;
+                if (std::abs(v.x) > reach || std::abs(v.y) > reach || -v.z - c.radius > depthRange) continue;
+            }
+            glUniformMatrix4fv(locModel, 1, GL_FALSE, glm::value_ptr(c.model));
+            c.mesh->drawDepthOnly(glm::mat4(1.0f), m_dirShadowShader);
         }
 
         sliceNear = sliceFar;
@@ -768,7 +774,7 @@ void RenderSystem::ShadingPass(EntityManager::Query<MeshComponent, Transform>& m
 
     // Additive meshes are left out here: see AdditivePass.
     static std::vector<OpaqueDraw> draws; // render thread only; kept to reuse its capacity
-    GatherOpaqueNearestFirst(meshQuery, cameraPos, draws);
+    GatherOpaqueNearestFirst(meshQuery, cameraPos, ViewFrustum(projection * view), draws);
     for (const OpaqueDraw& d : draws) {
         MeshComponent* meshC = d.meshC;
         Transform* transform = d.transform;
@@ -809,11 +815,17 @@ void RenderSystem::AdditivePass(EntityManager::Query<MeshComponent, Transform>& 
     const glm::mat4& projection,
     const glm::vec3& cameraPos)
 {
-    bool any = false;
+    // The visible additive meshes, gathered first so nothing is touched when none are on screen (most of the 220 beams
+    // are off-screen at the follow camera's distance).
+    const ViewFrustum frustum(projection * view);
+    static std::vector<std::pair<MeshComponent*, Transform*>> visible;   // render thread only; capacity reused
+    visible.clear();
     for (auto [entity, meshC, transform] : meshQuery) {
-        if (meshC->enabled && meshC->mesh && meshC->additive) { any = true; break; }
+        if (!meshC->enabled || !meshC->mesh || !meshC->additive) continue;
+        if (!frustum.MeshVisible(*meshC->mesh, transform->getModelMatrix())) continue;
+        visible.emplace_back(meshC, transform);
     }
-    if (!any) return;
+    if (visible.empty()) return;
 
     // Blend state isn't guaranteed on entry (ParticleSystem::Draw disables
     // it when done), so set what we need and put back what we found.
@@ -835,9 +847,7 @@ void RenderSystem::AdditivePass(EntityManager::Query<MeshComponent, Transform>& 
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
 
-    for (auto [entity, meshC, transform] : meshQuery) {
-        if (!meshC->enabled || !meshC->mesh || !meshC->additive) continue;
-
+    for (auto [meshC, transform] : visible) {
         const glm::mat4 model = transform->getModelMatrix();
 
         // A material whose shader failed to compile binds nothing: drawing anyway would run the PREVIOUS program with

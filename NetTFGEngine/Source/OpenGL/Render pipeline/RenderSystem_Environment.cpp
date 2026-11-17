@@ -885,8 +885,10 @@ void RenderSystem::CaptureProbeScene(EntityManager::Query<MeshComponent, Transfo
 
         // The static scene, lit like the frame (minus SSAO and point light shadows, plus the sky's environment).
         BindLightingInputs(true);
+        const ViewFrustum faceFrustum(projection * view);
         for (auto [entity, meshC, transform] : meshQuery) {
             if (!meshC->enabled || !meshC->mesh || meshC->additive || !meshC->reflectionProbeVisible) continue;
+            if (!faceFrustum.MeshVisible(*meshC->mesh, transform->getModelMatrix())) continue;
             if (Material* mat = meshC->mesh->getMaterial())
                 SetLightingUniforms(mat, pos, true);
             meshC->mesh->bindMaterial(transform->getModelMatrix(), view, projection);

@@ -65,6 +65,11 @@ public:
         return deltaProcessor->CompareDeltas(deltas,state);
     }
 
+    bool PredictionNeedsResimulation(const GameStateBlob& state, const std::vector<DeltaStateBlob>& deltas,
+        int localPlayerId) const override {
+        return deltaProcessor->NeedsResimulation(deltas, state, localPlayerId);
+    }
+
     std::string DescribeDeltaMismatch(const GameStateBlob& state, const std::vector<DeltaStateBlob>& deltas) const override {
         return deltaProcessor->DescribeMismatch(deltas, state);
     }

@@ -176,6 +176,13 @@ public:
     virtual void GetGeneratedDeltas(std::vector<DeltaStateBlob>& deltas) { deltas = generatedDeltas; }
     virtual bool CompareStates(const GameStateBlob& a, const GameStateBlob& b) const = 0;
     virtual bool CompareStateWithDeltas(const GameStateBlob& state, const std::vector<DeltaStateBlob>& deltas)  const = 0;
+    // Client prediction, when CompareStateWithDeltas found a difference: whether it is worth re-simulating the predicted
+    // frames (see IDeltaHandler::NeedsResimulation). Default: any difference is.
+    virtual bool PredictionNeedsResimulation(const GameStateBlob& state, const std::vector<DeltaStateBlob>& deltas,
+        int localPlayerId) const {
+        (void)localPlayerId;
+        return !CompareStateWithDeltas(state, deltas);
+    }
     // For the reconciliation log: which part of state differs from the deltas ("" if not known). Diagnostic only.
     virtual std::string DescribeDeltaMismatch(const GameStateBlob& state, const std::vector<DeltaStateBlob>& deltas) const { return ""; }
     virtual void GenerateDeltas(const GameStateBlob& previousState, const GameStateBlob& newState) = 0;

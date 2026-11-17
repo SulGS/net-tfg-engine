@@ -43,6 +43,17 @@ public:
         return true;
     }
 
+    // See IDeltaHandler::NeedsResimulation: true if any handler wants the predicted frames re-run.
+    bool NeedsResimulation(const std::vector<DeltaStateBlob>& deltas,
+        const GameStateBlob& predictedState, int localPlayerId) {
+        for (const auto& deltaBlob : deltas) {
+            auto it = handlers.find(deltaBlob.delta_type);
+            if (it != handlers.end() && it->second->NeedsResimulation(deltaBlob, predictedState, localPlayerId))
+                return true;
+        }
+        return false;
+    }
+
     // First delta that doesn't match, described by its handler; "" when they all match.
     std::string DescribeMismatch(const std::vector<DeltaStateBlob>& deltas,
         const GameStateBlob& currentState) {

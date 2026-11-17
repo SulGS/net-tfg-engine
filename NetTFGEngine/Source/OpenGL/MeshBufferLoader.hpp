@@ -25,6 +25,7 @@ struct PreparedTexture {
     GLenum uploadFormat = 0;
     bool isNormalMap = false;
     bool compressed = false;                    // true: every level is in `levels`; false: level 0 + glGenerateMipmap
+    bool precompressed = false;                 // `levels` are BC7 blocks from the packager: glCompressedTexImage2D
     std::vector<std::vector<uint8_t>> levels;   // level 0 first
 };
 
@@ -168,25 +169,133 @@ namespace MeshBufferLoader
         return out;
     }
 
+    // One image of an NTMB container (see AssetsPackager.py): its BC7 mip chain, pointing into the asset's bytes.
+    struct PrecompressedImage {
+        int sourceWidth = 0, sourceHeight = 0;    // the image in the glb, before the packager's size cap
+        std::vector<std::pair<const uint8_t*, uint32_t>> levels;   // level 0 = largest stored, down to 1x1
+    };
+
+    // "NTMB" container: the glb plus its images BC7-encoded offline. False (and glb = the whole asset) for a plain glb
+    // or a malformed container.
+    inline bool ParseNTMB(const uint8_t* data, size_t size, const uint8_t*& glb, size_t& glbSize,
+        std::unordered_map<int, PrecompressedImage>& images)
+    {
+        glb = data;
+        glbSize = size;
+        images.clear();
+        if (size < 16 || std::memcmp(data, "NTMB", 4) != 0) return false;
+
+        size_t off = 4;
+        auto readU32 = [&](uint32_t& v) { if (off + 4 > size) return false; std::memcpy(&v, data + off, 4); off += 4; return true; };
+        uint32_t version = 0;
+        uint64_t gSize = 0;
+        if (!readU32(version) || version != 1 || off + 8 > size) return false;
+        std::memcpy(&gSize, data + off, 8);
+        off += 8;
+        if (gSize > size - off) return false;
+        const uint8_t* g = data + off;
+        off += static_cast<size_t>(gSize);
+
+        uint32_t count = 0;
+        if (!readU32(count)) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t index = 0, sw = 0, sh = 0, levels = 0;
+            if (!readU32(index) || !readU32(sw) || !readU32(sh) || !readU32(levels) || levels == 0 || levels > 32)
+                return false;
+            PrecompressedImage img;
+            img.sourceWidth = static_cast<int>(sw);
+            img.sourceHeight = static_cast<int>(sh);
+            for (uint32_t l = 0; l < levels; ++l) {
+                uint32_t bytes = 0;
+                if (!readU32(bytes) || bytes > size - off) return false;
+                img.levels.emplace_back(data + off, bytes);
+                off += bytes;
+            }
+            images[static_cast<int>(index)] = std::move(img);
+        }
+
+        glb = g;
+        glbSize = static_cast<size_t>(gSize);
+        return true;
+    }
+
+    // BC7 bytes of a w x h level.
+    inline size_t BC7LevelSize(int w, int h) { return static_cast<size_t>((w + 3) / 4) * ((h + 3) / 4) * 16; }
+
+    // The packager's BC7 chain as a PreparedTexture, skipping levels for the base-mip setting. baseMip counts from the
+    // source image (as in PrepareTexture), and the stored chain may already start smaller (size cap). Empty (width 0)
+    // if the data doesn't add up.
+    inline PreparedTexture PreparePrecompressedTexture(const PrecompressedImage& img, bool sRGB, bool isNormalMap, int baseMip)
+    {
+        PreparedTexture out;
+        out.isNormalMap = isNormalMap;
+        out.compressed = true;
+        out.precompressed = true;
+        out.internalFormat = sRGB ? GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM : GL_COMPRESSED_RGBA_BPTC_UNORM;
+        out.uploadFormat = GL_RGBA;
+
+        // Level 0's size, from the source and the number of levels (the chain always ends at 1x1).
+        int w = img.sourceWidth, h = img.sourceHeight, reduction = 0;
+        auto chainLength = [](int cw, int ch) { int n = 1; while (cw > 1 || ch > 1) { cw = std::max(1, cw / 2); ch = std::max(1, ch / 2); ++n; } return n; };
+        while (chainLength(w, h) > static_cast<int>(img.levels.size()) && (w > 1 || h > 1)) {
+            w = std::max(1, w / 2);
+            h = std::max(1, h / 2);
+            ++reduction;
+        }
+
+        const int skip = std::clamp(baseMip - reduction, 0, static_cast<int>(img.levels.size()) - 1);
+        for (int i = 0; i < skip; ++i) { w = std::max(1, w / 2); h = std::max(1, h / 2); }
+        out.width = w;
+        out.height = h;
+
+        int lw = w, lh = h;
+        for (size_t l = static_cast<size_t>(skip); l < img.levels.size(); ++l) {
+            if (img.levels[l].second != BC7LevelSize(lw, lh)) {
+                Debug::Error("GLTF") << "Precompressed texture level " << l << " has " << img.levels[l].second
+                    << " bytes, expected " << BC7LevelSize(lw, lh) << " for " << lw << "x" << lh << "\n";
+                return PreparedTexture{};
+            }
+            out.levels.emplace_back(img.levels[l].first, img.levels[l].first + img.levels[l].second);
+            lw = std::max(1, lw / 2);
+            lh = std::max(1, lh / 2);
+        }
+        return out;
+    }
+
     // CPU half. Settings (texture base mip, compression) are read here, at prepare time.
     inline PreparedMesh PrepareMeshBuffer(const uint8_t* data, size_t size)
     {
         PreparedMesh out;
 
+        const auto& rs = RenderSettings::instance();
+        const int  baseMip = rs.texBaseMip();
+        const bool useCompression = rs.texCompression();
+
+        // Packed by AssetsPackager as an NTMB container: its BC7 chains (source resolution) are uploaded as they are, in
+        // every preset. The glb inside has no image bytes (they'd be the same textures twice), so there is nothing to
+        // decode. The packager wraps every glb that has images, so the plain-glb path below (and with it the compression
+        // setting) only serves meshes without textures and glbs loaded from outside the packer.
+        const uint8_t* glb = data;
+        size_t glbSize = size;
+        std::unordered_map<int, PrecompressedImage> precompressed;
+        const bool usePrecompressed = ParseNTMB(data, size, glb, glbSize, precompressed);
+
         tinygltf::TinyGLTF loader;
         tinygltf::Model    model;
         std::string        err, warn;
 
-        if (!loader.LoadBinaryFromMemory(&model, &err, &warn, data, static_cast<unsigned int>(size), "")) {
+        if (usePrecompressed) {
+            // Leave the images empty: the container's glb carries 1-byte stand-ins for them (the BC7 data replaces them).
+            loader.SetImageLoader([](tinygltf::Image*, const int, std::string*, std::string*, int, int,
+                const unsigned char*, int, void*) { return true; }, nullptr);
+        }
+
+        if (!loader.LoadBinaryFromMemory(&model, &err, &warn, glb, static_cast<unsigned int>(glbSize), "")) {
             Debug::Error("GLTF") << err << "\n";
             return out;
         }
         if (!warn.empty())
             Debug::Warning("GLTF") << warn << "\n";
-
-        const auto& rs = RenderSettings::instance();
-        const int  baseMip = rs.texBaseMip();
-        const bool useCompression = rs.texCompression();
 
         // Keyed by (imageSource << 1 | sRGB) so the same image used sRGB and linear gets two separate GL textures.
         std::unordered_map<uint64_t, int> texIndexByKey;
@@ -204,7 +313,18 @@ namespace MeshBufferLoader
             if (it != texIndexByKey.end())
                 return it->second;
 
-            out.textures.push_back(PrepareTexture(model.images[tex.source], sRGB, isNormalMap, baseMip, useCompression));
+            if (usePrecompressed) {
+                auto pre = precompressed.find(tex.source);
+                if (pre == precompressed.end())
+                    return -1;   // not in the container (the packager encodes every image, so it shouldn't happen)
+                PreparedTexture t = PreparePrecompressedTexture(pre->second, sRGB, isNormalMap, baseMip);
+                if (t.width == 0)
+                    return -1;
+                out.textures.push_back(std::move(t));
+            }
+            else {
+                out.textures.push_back(PrepareTexture(model.images[tex.source], sRGB, isNormalMap, baseMip, useCompression));
+            }
             const int index = static_cast<int>(out.textures.size()) - 1;
             texIndexByKey[key] = index;
             return index;
@@ -409,8 +529,12 @@ namespace MeshBufferLoader
 
             int w = tex.width, h = tex.height;
             for (size_t level = 0; level < tex.levels.size(); ++level) {
-                glTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(level), tex.internalFormat, w, h, 0,
-                    tex.uploadFormat, GL_UNSIGNED_BYTE, tex.levels[level].data());
+                if (tex.precompressed)
+                    glCompressedTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(level), tex.internalFormat, w, h, 0,
+                        static_cast<GLsizei>(tex.levels[level].size()), tex.levels[level].data());
+                else
+                    glTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(level), tex.internalFormat, w, h, 0,
+                        tex.uploadFormat, GL_UNSIGNED_BYTE, tex.levels[level].data());
                 w = std::max(1, w / 2);
                 h = std::max(1, h / 2);
                 // Each level's bytes are only needed for its upload: free them as we go, not at the end.

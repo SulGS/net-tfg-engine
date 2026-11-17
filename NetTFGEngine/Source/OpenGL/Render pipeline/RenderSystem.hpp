@@ -59,6 +59,38 @@ struct GPUEnvProbe {
     glm::vec4 parallaxMax;
 };
 
+// The 6 planes of a view-projection's clip volume (world space, normalised, pointing inward), for sphere culling.
+struct ViewFrustum {
+    glm::vec4 planes[6];
+
+    explicit ViewFrustum(const glm::mat4& m)
+    {
+        const glm::vec4 r0(m[0][0], m[1][0], m[2][0], m[3][0]);
+        const glm::vec4 r1(m[0][1], m[1][1], m[2][1], m[3][1]);
+        const glm::vec4 r2(m[0][2], m[1][2], m[2][2], m[3][2]);
+        const glm::vec4 r3(m[0][3], m[1][3], m[2][3], m[3][3]);
+        planes[0] = r3 + r0; planes[1] = r3 - r0;
+        planes[2] = r3 + r1; planes[3] = r3 - r1;
+        planes[4] = r3 + r2; planes[5] = r3 - r2;
+        for (glm::vec4& pl : planes) pl /= std::max(glm::length(glm::vec3(pl)), 1e-6f);
+    }
+
+    bool SphereVisible(const glm::vec3& c, float r) const
+    {
+        for (const glm::vec4& pl : planes)
+            if (glm::dot(glm::vec3(pl), c) + pl.w < -r) return false;
+        return true;
+    }
+
+    // A mesh without bounds (worldBoundingSphere false) is always visible.
+    bool MeshVisible(const Mesh& mesh, const glm::mat4& model) const
+    {
+        glm::vec3 c;
+        float r;
+        return !mesh.worldBoundingSphere(model, c, r) || SphereVisible(c, r);
+    }
+};
+
 // Concrete type for the mesh query used across passes.
 using MeshQuery = decltype(
     std::declval<EntityManager>().CreateQuery<MeshComponent, Transform>());

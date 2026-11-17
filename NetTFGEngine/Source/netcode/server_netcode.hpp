@@ -86,21 +86,20 @@ public:
         return gameState;
     }
 
-	GameStateBlob GetStateAtFrame(int frame) {
+	// Hash of the state at `frame` (IGameLogic::HashState), computed once when that frame was simulated. Frames older than
+	// the history (or not simulated yet) get the current state's hash, as before. O(1), nothing copied: it used to copy
+	// the whole history (up to 300 x 4 KB) per PACKET_HASH, under the lock Tick() needs.
+	void GetHashAtFrame(int frame, uint8_t (&outHash)[SHA256_DIGEST_LENGTH]) {
 		std::lock_guard<std::mutex> lk(mtx);
 
-		std::queue<GameStateBlob> tempQueue = stateHistory;
-		while (!tempQueue.empty())
-		{
-			GameStateBlob s = tempQueue.front();
-			tempQueue.pop();
-			if (s.frame == frame)
-			{
-				return s;
+		if (frame >= 0) {
+			const HistoryEntry& e = stateHistory[static_cast<size_t>(frame) % kStateHistorySize];
+			if (e.frame == frame) {
+				std::memcpy(outHash, e.hash, SHA256_DIGEST_LENGTH);
+				return;
 			}
 		}
-
-		return gameState;
+		gameLogic->HashState(gameState, outHash);
 	}
 
     void SetGameLogic(std::unique_ptr<IGameLogic> logic) {
@@ -109,6 +108,7 @@ public:
         gameLogic->isServer = true;
         gameLogic->Init(gameState);
         gameState.frame = 0;
+        std::fill(stateHistory.begin(), stateHistory.end(), HistoryEntry{});
     }
 
     IGameLogic* GetGameLogic() {
@@ -122,7 +122,14 @@ private:
     std::mutex mtx;
     int currentFrame = 0;
     GameStateBlob gameState;
-	std::queue<GameStateBlob> stateHistory;
+	// Ring of the last kStateHistorySize simulated frames, slot = frame % size. Only the hash is kept: it is all anyone
+	// reads back (the hash check), and 32 bytes per frame instead of a 4 KB state.
+	static constexpr size_t kStateHistorySize = 300;
+	struct HistoryEntry {
+		int frame = -1;
+		uint8_t hash[SHA256_DIGEST_LENGTH]{};
+	};
+	std::vector<HistoryEntry> stateHistory = std::vector<HistoryEntry>(kStateHistorySize);
     std::unique_ptr<IGameLogic> gameLogic;
     InputHistory appliedInputs;
     EventsHistory appliedEvents;
@@ -160,11 +167,9 @@ private:
         appliedEvents[frame + 1] = gameLogic->generatedEvents;
         gameState.frame = frame+1;
 
-		stateHistory.push(gameState);
-		if (stateHistory.size() > 300) 
-		{
-			stateHistory.pop();
-		}
+		HistoryEntry& slot = stateHistory[static_cast<size_t>(gameState.frame) % kStateHistorySize];
+		slot.frame = gameState.frame;
+		gameLogic->HashState(gameState, slot.hash);
     }
 
     // Called from Tick() (lock already held); keeps memory bounded

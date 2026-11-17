@@ -49,7 +49,7 @@ LDDEPS += ../Binaries/linux-x86_64/Debug/Engine/libNetTFGEngine.a ../Binaries/li
 ALL_LDFLAGS += $(LDFLAGS) -L../Binaries/linux-x86_64/Debug/Engine -L../vcpkg_installed/x64-linux/lib -L../vcpkg_installed/x64-linux/debug/lib -L/usr/lib64 -m64 -Wl,-rpath,'$$ORIGIN'
 define POSTBUILDCMDS
 	@echo Running postbuild commands
-	[ -d "Assets" ] && python3 "../AssetsPackager.py" "Assets" "../Binaries/linux-x86_64/Debug/GameClient" || true
+	if [ -d "Assets" ]; then python3 "../AssetsPackager.py" "Assets" "../Binaries/linux-x86_64/Debug/GameClient"; fi
 endef
 
 else ifeq ($(config),release)
@@ -64,7 +64,7 @@ LDDEPS += ../Binaries/linux-x86_64/Release/Engine/libNetTFGEngine.a ../Binaries/
 ALL_LDFLAGS += $(LDFLAGS) -L../Binaries/linux-x86_64/Release/Engine -L../vcpkg_installed/x64-linux/lib -L/usr/lib64 -m64 -Wl,-rpath,'$$ORIGIN'
 define POSTBUILDCMDS
 	@echo Running postbuild commands
-	[ -d "Assets" ] && python3 "../AssetsPackager.py" "Assets" "../Binaries/linux-x86_64/Release/GameClient" || true
+	if [ -d "Assets" ]; then python3 "../AssetsPackager.py" "Assets" "../Binaries/linux-x86_64/Release/GameClient"; fi
 endef
 
 else ifeq ($(config),dist)
@@ -79,7 +79,7 @@ LDDEPS += ../Binaries/linux-x86_64/Dist/Engine/libNetTFGEngine.a ../Binaries/lin
 ALL_LDFLAGS += $(LDFLAGS) -L../Binaries/linux-x86_64/Dist/Engine -L../vcpkg_installed/x64-linux/lib -L/usr/lib64 -m64 -Wl,-rpath,'$$ORIGIN'
 define POSTBUILDCMDS
 	@echo Running postbuild commands
-	[ -d "Assets" ] && python3 "../AssetsPackager.py" "Assets" "../Binaries/linux-x86_64/Dist/GameClient" || true
+	if [ -d "Assets" ]; then python3 "../AssetsPackager.py" "Assets" "../Binaries/linux-x86_64/Dist/GameClient"; fi
 endef
 
 endif
