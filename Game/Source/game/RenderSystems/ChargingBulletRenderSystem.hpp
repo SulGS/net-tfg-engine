@@ -68,6 +68,7 @@ public:
 
                     if (!ship->isShooting)
                     {
+                        RecycleGlowMesh(entityManager, effectEntity, GlowKind::Orb);
                         entityManager.DestroyEntity(effectEntity);
                     }
                     else

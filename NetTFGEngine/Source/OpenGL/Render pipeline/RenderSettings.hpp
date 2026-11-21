@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <glm/glm.hpp>
 #include <fstream>
@@ -185,6 +185,15 @@ public:
         static constexpr float kDistance[kDirShadowDetailLevels] = { 40.0f, 80.0f, 120.0f, 160.0f, 200.0f };
         return kDistance[m_dirShadowDetail];
     }
+
+    // RUNTIME — SHADOW FILTER: taps per pixel of the PCSS filters (point and directional), 0 = very low .. 4 = ultra
+    // like the presets. Uniforms, so changing it needs nothing else. The blocker search is the same for both.
+    static constexpr int kShadowFilterLevels = 5;
+    void setShadowFilterQuality(int v) { m_shadowFilterQuality = std::clamp(v, 0, kShadowFilterLevels - 1); }
+    int  getShadowFilterQuality() const { return m_shadowFilterQuality; }
+    int getShadowBlockerSamples() const { static constexpr int k[] = { 8, 8, 8, 12, 16 };  return k[m_shadowFilterQuality]; }
+    int getPointShadowPCFSamples() const { static constexpr int k[] = { 8, 12, 16, 24, 32 }; return k[m_shadowFilterQuality]; }
+    int getDirShadowPCFSamples() const { static constexpr int k[] = { 8, 12, 16, 20, 24 };   return k[m_shadowFilterQuality]; }
 
     // RUNTIME — HDR / TONEMAPPING
     void  setExposure(float v) { m_exposure = v; }
@@ -416,6 +425,7 @@ public:
             else if (k == "dirShadows")           setDirShadowsEnabled(b);
             else if (k == "dirShadowRes")         setDirShadowResolution(i);
             else if (k == "dirShadowDetail")      setDirShadowDetail(i);
+            else if (k == "shadowFilter")         setShadowFilterQuality(i);
 
             else if (k == "exposure")             setExposure(v);
             else if (k == "filmic")               setFilmicEnabled(b);
@@ -508,6 +518,7 @@ public:
         f << "dirShadows " << (m_dirShadowsEnabled ? 1 : 0) << "\n";
         f << "dirShadowRes " << m_dirShadowRes << "\n";
         f << "dirShadowDetail " << m_dirShadowDetail << "\n";
+        f << "shadowFilter " << m_shadowFilterQuality << "\n";
 
         f << "exposure " << m_exposure << "\n";
         f << "filmic " << (m_filmicEnabled ? 1 : 0) << "\n";
@@ -596,6 +607,7 @@ public:
           << " | textures mip " << m_baseMip << (m_useCompression ? " compressed" : " uncompressed")
           << " | point shadows " << (m_shadowsEnabled ? std::to_string(m_shadowRes) + " x" + std::to_string(m_maxShadowLights) : std::string("off"))
           << " | dir shadows " << (m_dirShadowsEnabled ? std::to_string(m_dirShadowRes) + " detail " + std::to_string(m_dirShadowDetail) : std::string("off"))
+          << " | shadow filter " << m_shadowFilterQuality
           << " | SSAO " << (m_ssaoEnabled ? std::to_string(m_ssaoSamples) + " samples 1/" + std::to_string(m_ssaoResolutionScale) : std::string("off"))
           << " | SSR " << (m_ssrEnabled ? std::to_string(m_ssrSteps) + " steps 1/" + std::to_string(m_ssrResolutionScale) : std::string("off"))
           << " | bloom " << (m_bloomEnabled ? std::to_string(m_bloomPasses) + " passes" : std::string("off"))
@@ -737,6 +749,7 @@ private:
             m_dirShadowsEnabled = false;
             m_dirShadowRes = 256;
             m_dirShadowDetail = 0;
+            m_shadowFilterQuality = 0;
             m_exposure = 1.0f;
             m_filmicEnabled = false;
             m_gamma = 2.2f;
@@ -763,6 +776,7 @@ private:
             m_dirShadowsEnabled = true;
             m_dirShadowRes = 512;
             m_dirShadowDetail = 1;
+            m_shadowFilterQuality = 1;
             m_exposure = 1.0f;
             m_filmicEnabled = false;
             m_gamma = 2.2f;
@@ -789,6 +803,7 @@ private:
             m_dirShadowsEnabled = true;
             m_dirShadowRes = 1024;
             m_dirShadowDetail = 2;
+            m_shadowFilterQuality = 2;
             m_exposure = 1.0f;
             m_filmicEnabled = true;
             m_filmicShoulder = 0.22f;
@@ -825,6 +840,7 @@ private:
             m_dirShadowsEnabled = true;
             m_dirShadowRes = 2048;
             m_dirShadowDetail = 3;
+            m_shadowFilterQuality = 3;
             m_exposure = 1.0f;
             m_filmicEnabled = true;
             m_filmicShoulder = 0.22f;
@@ -861,6 +877,7 @@ private:
             m_dirShadowsEnabled = true;
             m_dirShadowRes = 4096;
             m_dirShadowDetail = 4;
+            m_shadowFilterQuality = 4;
             m_exposure = 1.2f;
             m_filmicEnabled = true;
             m_filmicShoulder = 0.22f;
@@ -954,6 +971,7 @@ private:
     bool  m_dirShadowsEnabled = true;  // independent toggle
     int   m_dirShadowRes = 2048;       // independent resolution
     int   m_dirShadowDetail = 3;       // cascades + distance tier, see getDirShadowCascades()
+    int   m_shadowFilterQuality = 3;   // PCSS taps tier, see getPointShadowPCFSamples()
 
     // HDR / Tonemapping
     float m_exposure = 1.0f;

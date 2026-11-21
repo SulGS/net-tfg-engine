@@ -1,4 +1,4 @@
-#ifndef ASTEROIDS
+﻿#ifndef ASTEROIDS
 #define ASTEROIDS
 
 // Client side of the game: AsteroidShooterClientGame (the shared logic plus local input and the exit-to-lobby check)
@@ -157,7 +157,10 @@ public:
             auto q = em.CreateQuery<ECSBullet, MeshComponent>();
             for (auto [e, ecsb, mesh] : q)
                 if (stateActiveBulletIds.find(ecsb->id) == stateActiveBulletIds.end())
+                {
+                    RecycleGlowMesh(em, e, GlowKind::Bolt);
                     em.DestroyEntity(e);
+                }
         }
 
         // Update or create bullets
@@ -278,6 +281,7 @@ public:
         // (Client::prefetchMeshes): waited for here without blocking, so the steps below only upload to the GPU.
         AddPrefetchWait(plan, "Cargando modelos", 6.0f);
         plan.Add("Creando jugadores", 0.5f, [this]() { CreatePlayers(); });
+        plan.Add("Preparando efectos", 0.1f, [this]() { PrewarmEffects(); });
         plan.Add("Preparando la interfaz", 0.1f, [this]() { CreateCameraAndHud(); });
         plan.Add("Construyendo la arena", 0.2f, [this]() { CreateLavaFloor(); });
         plan.Add("Construyendo la arena", 1.5f, [this]() { CreateArenaFloor(); });
@@ -293,6 +297,7 @@ public:
         PrecompileEffectShaders();
         CreateLighting();
         CreatePlayers();
+        PrewarmEffects();
         CreateCameraAndHud();
         CreateLavaFloor();
         CreateArenaFloor();
@@ -335,6 +340,7 @@ private:
 		world.GetEntityManager().RegisterComponentType<BulletVisual>();
 		world.GetEntityManager().RegisterComponentType<GameStatusText>();
 		world.GetEntityManager().RegisterComponentType<ShieldEffect>();
+		world.GetEntityManager().RegisterComponentType<GlowMeshPool>();
 		world.GetEntityManager().RegisterComponentType<AbilityHudIcon>();
 		RegisterPauseMenuComponents(world.GetEntityManager());
 		world.GetEntityManager().RegisterComponentType<MatchStartTimer>();
@@ -349,6 +355,11 @@ private:
         // hitches on integrated GPUs were these compiles).
         for (const char* frag : { "laser_bolt.frag", "laser_charge.frag", "laser_shield.frag" })
             Material warmUp("glow_volume.vert", frag);
+    }
+
+    // Every bolt / orb / shield Mesh the match can have at once, built now instead of at the frame of the shot.
+    void PrewarmEffects() {
+        PrewarmGlowMeshPool(world.GetEntityManager(), MAX_BULLETS, NUM_PLAYERS, NUM_PLAYERS);
     }
 
     void CreateLighting() {
@@ -642,22 +653,25 @@ private:
         const char* const laserBeamMesh = "laser_beam.glb";
         const glm::vec3   laserBeamScale(2.0f, 2.0f, 20.0f);
 
-        // One Material per wall/spoke (own power/warning/flash uniforms, driven by LaserWallRenderSystem); the program is
-        // shared via ShaderLoader's cache. seed desyncs the noise between neighbours. Drawn additively, so the colours
-        // below are light ADDED to the scene, not a surface colour.
-        // uSeed desyncs neighbouring beams; the lights use the same value (LaserWallVisual::seed).
+        // ONE Material for every wall/spoke, so RenderSystem draws all the visible beams in a single instanced call;
+        // what differs per beam (power/warning/flash, driven by LaserWallRenderSystem, and the seed) is in
+        // MeshComponent::instanceParams. Drawn additively, so the colours below are light ADDED to the scene, not a
+        // surface colour. The seed desyncs the noise of neighbouring beams; the lights use the same value
+        // (LaserWallVisual::seed).
         auto laserWallSeed = [](const glm::vec3& pos) { return pos.x * 0.173f + pos.y * 0.291f; };
-        auto makeLaserWallMaterial = [&laserWallSeed](const glm::vec3& pos)
-            {
-                auto mat = std::make_shared<Material>("laser_wall.vert", "laser_wall.frag");
-                mat->setVec3("uBeamColor", LASER_WALL_BEAM_COLOR);
-                mat->setVec3("uWarnColor", LASER_WALL_WARN_COLOR);
-                mat->setVec3("uHotColor", LASER_WALL_HOT_COLOR);
-                mat->setFloat("uGlowStrength", 1.6f);
-                mat->setFloat("uCoreStrength", 3.0f);
-                mat->setFloat("uSeed", laserWallSeed(pos));
-                return mat;
-            };
+        auto laserWallMaterial = std::make_shared<Material>("laser_wall.vert", "laser_wall.frag");
+        laserWallMaterial->setVec3("uBeamColor", LASER_WALL_BEAM_COLOR);
+        laserWallMaterial->setVec3("uWarnColor", LASER_WALL_WARN_COLOR);
+        laserWallMaterial->setVec3("uHotColor", LASER_WALL_HOT_COLOR);
+        laserWallMaterial->setFloat("uGlowStrength", 1.6f);
+        laserWallMaterial->setFloat("uCoreStrength", 3.0f);
+        auto addBeamMesh = [&em, &laserWallSeed, &laserWallMaterial, laserBeamMesh](Entity beam, const glm::vec3& pos) {
+            MeshComponent* mc = em.AddComponent<MeshComponent>(beam,
+                MeshComponent(new Mesh(laserBeamMesh, laserWallMaterial)));
+            mc->castShadows = false;
+            mc->additive = true;
+            mc->instanceParams[1] = glm::vec4(laserWallSeed(pos), 0.0f, 0.0f, 0.0f);
+        };
 
         // Beam light row (LaserVisuals.hpp) along the axis of the transform already set up, plus the animation state
         // that drives it (LaserWallRenderSystem).
@@ -680,10 +694,7 @@ private:
             LaserWallID lwid(ArenaLayout::CellId(w.cellX, w.cellY), w.dir, w.half);
             lwid.enabled = w.onBorder;
             em.AddComponent<LaserWallID>(e, lwid);
-            MeshComponent* mc = em.AddComponent<MeshComponent>(e,
-                MeshComponent(new Mesh(laserBeamMesh, makeLaserWallMaterial(w.pos))));
-            mc->castShadows = false;
-            mc->additive = true;
+            addBeamMesh(e, w.pos);
         }
 
         // Center spokes
@@ -699,10 +710,7 @@ private:
             lwid.enabled = false;
             em.AddComponent<LaserWallID>(e, lwid);
             em.AddComponent<CenterSpoke>(e, CenterSpoke{});
-            MeshComponent* mc = em.AddComponent<MeshComponent>(e,
-                MeshComponent(new Mesh(laserBeamMesh, makeLaserWallMaterial(s.pos))));
-            mc->castShadows = false;
-            mc->additive = true;
+            addBeamMesh(e, s.pos);
         }
     }
 

@@ -33,7 +33,10 @@ namespace {
     constexpr int kSHSampleSize = 32;      // capture mip read back for the SH projection
     // Captures per frame while some are pending: each is 6 scene renders (+ their shadow cascades), a prefilter and
     // a small readback. Two keeps a mid-match recapture (a tile dropping out) to a few short frames, not one long one.
-    constexpr int kProbesPerFrame = 2;
+    constexpr int kProbesPerFrame = 2;          // while filling probes never captured (the load / match start)
+    constexpr int kRecaptureFacesPerFrame = 2;  // a recapture (tile dropped) spread over frames: 3 frames per probe
+    constexpr int kCaptureLights = 48;          // nearest lights a capture is shaded with
+    constexpr int kMaxPendingSH = 8;
 
     // GL cube face order (+X, -X, +Y, -Y, +Z, -Z): view direction and up vector of each face's capture camera. The
     // same convention as ShadowPass, and the one FaceDir() (shaders and CPU) inverts.
@@ -361,6 +364,9 @@ void RenderSystem::InitEnvironment()
 {
     m_envProbeData.clear();
     m_envProbeReady.clear();
+    m_envProbeDirty.clear();
+    m_envProbeHasSH.clear();
+    m_envCapLayer = -1;
     m_envProbeCount = 0;
     m_envSkyReady = false;
     m_envSkyHash = 0;
@@ -399,8 +405,8 @@ void RenderSystem::InitEnvironment()
         Debug::Error("RenderSystem") << "BRDF LUT not rendered: no BRDF shader\n";
     glViewport(0, 0, kBrdfLutSize, kBrdfLutSize);
     glUseProgram(m_envBrdfShader);
-    glUniform1i(glGetUniformLocation(m_envBrdfShader, "uSize"), kBrdfLutSize);
-    glUniform1i(glGetUniformLocation(m_envBrdfShader, "uSampleCount"), kBrdfLutSamples);
+    glUniform1i(CachedUniformLocation(m_envBrdfShader, "uSize"), kBrdfLutSize);
+    glUniform1i(CachedUniformLocation(m_envBrdfShader, "uSampleCount"), kBrdfLutSamples);
     glBindVertexArray(m_quadVAO);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindVertexArray(0);
@@ -450,8 +456,12 @@ void RenderSystem::AllocateEnvironmentMaps(int res, int layers)
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, res, res);
     glBindRenderbuffer(GL_RENDERBUFFER, 0);
 
+    ReleasePendingSH();
     m_envProbeData.assign(layers, GPUEnvProbe{});
     m_envProbeReady.assign(layers, false);
+    m_envProbeDirty.assign(layers, true);
+    m_envProbeHasSH.assign(layers, false);
+    m_envCapLayer = -1;
     m_envSkyReady = false;
 
     Debug::Info("RenderSystem") << "Environment maps: " << res << "x" << res << ", " << m_envMips << " mips, "
@@ -477,6 +487,12 @@ void RenderSystem::DeleteEnvironmentMaps()
     m_envProbeCount = 0;
     m_envProbeData.clear();
     m_envProbeReady.clear();
+    m_envProbeDirty.clear();
+    m_envProbeHasSH.clear();
+    m_envCapLayer = -1;
+    ReleasePendingSH();
+    if (m_probeLightSSBO) glDeleteBuffers(1, &m_probeLightSSBO);
+    m_probeLightSSBO = 0;
 }
 
 bool RenderSystem::EnvironmentActive() const
@@ -578,30 +594,76 @@ void RenderSystem::EnvironmentPass(EntityManager& em, EntityManager::Query<MeshC
     // The sky is in every probe's background and lights its contents: a new sky invalidates them all, as does any
     // change in where the probes are.
     if (skyRendered || setHash.h != m_envProbeSetHash) {
-        std::fill(m_envProbeReady.begin(), m_envProbeReady.end(), false);
+        std::fill(m_envProbeDirty.begin(), m_envProbeDirty.end(), true);
+        m_envCapLayer = -1;
+        if (setHash.h != m_envProbeSetHash) {
+            // Other probes in these layers: their old captures and SH mean nothing now.
+            std::fill(m_envProbeReady.begin(), m_envProbeReady.end(), false);
+            std::fill(m_envProbeHasSH.begin(), m_envProbeHasSH.end(), false);
+        }
         m_envProbeSetHash = setHash.h;
     }
 
+    // SH readbacks queued in earlier frames whose GPU work is done.
+    PollCaptureSH(false);
+
+    for (size_t i = 0; i < probes.size(); ++i) {
+        ReflectionProbeComponent& probe = *probes[i].probe;
+        if (probe.recapture) {
+            // Recapture (a tile dropped nearby): the current capture stays in use until the new one is complete, so
+            // the cell never flashes to the sky's reflections.
+            m_envProbeDirty[i + 1] = true;
+            probe.recapture = false;
+        }
+    }
+
+    // Probes never captured (the match start) are filled fast, whole probes per frame; recaptures go a few faces per
+    // frame, so a dropped tile doesn't cost a string of 20-60 ms frames on integrated GPUs.
+    bool filling = false;
+    for (size_t i = 0; i < probes.size(); ++i)
+        if (!m_envProbeReady[i + 1]) { filling = true; break; }
+    int faceBudget = filling ? 6 * kProbesPerFrame : kRecaptureFacesPerFrame;
+
     int captured = 0;
+    if (m_envCapLayer > (int)probes.size()) m_envCapLayer = -1;   // its probe is gone
+    while (faceBudget > 0) {
+        if (m_envCapLayer < 0) {
+            // Next probe to capture: never captured ones first.
+            int pick = -1;
+            for (size_t i = 0; i < probes.size() && pick < 0; ++i)
+                if (m_envProbeDirty[i + 1] && !m_envProbeReady[i + 1]) pick = (int)i + 1;
+            for (size_t i = 0; i < probes.size() && pick < 0; ++i)
+                if (m_envProbeDirty[i + 1]) pick = (int)i + 1;
+            if (pick < 0) break;
+            m_envCapLayer = pick;
+            m_envCapFace = 0;
+            m_envProbeDirty[pick] = false;   // a recapture asked meanwhile sets it again
+        }
+
+        const int layer = m_envCapLayer;
+        const ReflectionProbeComponent& probe = *probes[layer - 1].probe;
+        const int faces = std::min(faceBudget, 6 - m_envCapFace);
+        CaptureProbeScene(meshQuery, sky, probes[layer - 1].pos,
+            std::max(probe.captureNear, 0.01f), std::max(probe.captureFar, probe.captureNear + 1.0f),
+            m_envCapFace, faces);
+        m_envCapFace += faces;
+        faceBudget -= faces;
+
+        if (m_envCapFace >= 6) {
+            PrefilterCaptureInto(layer);
+            QueueCaptureSH(layer);
+            m_envProbeReady[layer] = true;
+            m_envCapLayer = -1;
+            ++captured;
+        }
+    }
+
     for (size_t i = 0; i < probes.size(); ++i) {
         const int layer = (int)i + 1;
         ReflectionProbeComponent& probe = *probes[i].probe;
-        if (probe.recapture) {
-            m_envProbeReady[layer] = false;
-            probe.recapture = false;
-        }
-
-        if (!m_envProbeReady[layer] && captured < kProbesPerFrame) {
-            CaptureProbeScene(meshQuery, sky, probes[i].pos,
-                std::max(probe.captureNear, 0.01f), std::max(probe.captureFar, probe.captureNear + 1.0f));
-            PrefilterCaptureInto(layer);
-            ProjectCaptureSH(m_envProbeData[layer]);
-            m_envProbeReady[layer] = true;
-            ++captured;
-        }
-
         GPUEnvProbe& g = m_envProbeData[layer];
-        if (m_envProbeReady[layer]) {
+        // Used once both halves are there: the prefiltered capture and its SH (until then the sky stands in).
+        if (m_envProbeReady[layer] && m_envProbeHasSH[layer]) {
             g.boxMin = glm::vec4(glm::min(probe.boxMin, probe.boxMax), std::max(probe.blendDistance, 1e-3f));
             g.boxMax = glm::vec4(glm::max(probe.boxMin, probe.boxMax), probe.parallaxCorrection ? 1.0f : 0.0f);
             const bool ownParallax = glm::all(glm::lessThan(probe.parallaxBoxMin, probe.parallaxBoxMax));
@@ -637,7 +699,7 @@ void RenderSystem::DrawSkyFace(const EnvironmentSkyComponent& sky, int face)
     glUseProgram(m_envSkyShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_CUBE_MAP, m_envSkySource);
-    auto loc = [this](const char* n) { return glGetUniformLocation(m_envSkyShader, n); };
+    auto loc = [this](const char* n) { return CachedUniformLocation(m_envSkyShader, n); };
     glUniform1i(loc("uSky"), 0);
     glUniform1i(loc("uHasSky"), m_envSkySource ? 1 : 0);
     glUniform1i(loc("uFace"), face);
@@ -819,11 +881,11 @@ bool RenderSystem::LoadSkyEquirect(const std::string& name)
     glUseProgram(m_envEquirectShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, pano);
-    glUniform1i(glGetUniformLocation(m_envEquirectShader, "uPanorama"), 0);
-    glUniform1i(glGetUniformLocation(m_envEquirectShader, "uSize"), size);
+    glUniform1i(CachedUniformLocation(m_envEquirectShader, "uPanorama"), 0);
+    glUniform1i(CachedUniformLocation(m_envEquirectShader, "uSize"), size);
     // Panorama texels per cube texel along a row is ~w / (4 * size): read the mip that matches (0 unless capped).
-    glUniform1f(glGetUniformLocation(m_envEquirectShader, "uLod"), std::max(0.0f, std::log2(float(w) / float(4 * size))));
-    const GLint faceLoc = glGetUniformLocation(m_envEquirectShader, "uFace");
+    glUniform1f(CachedUniformLocation(m_envEquirectShader, "uLod"), std::max(0.0f, std::log2(float(w) / float(4 * size))));
+    const GLint faceLoc = CachedUniformLocation(m_envEquirectShader, "uFace");
 
     glBindVertexArray(m_quadVAO);
     for (int f = 0; f < 6; ++f) {
@@ -850,13 +912,42 @@ bool RenderSystem::LoadSkyEquirect(const std::string& name)
     return true;
 }
 
+void RenderSystem::UploadCaptureLights(const glm::vec3& pos)
+{
+    // Nearest to the probe by distance to the light's sphere (a light already reaching it is 0 away).
+    static std::vector<std::pair<float, int>> order;   // render thread only
+    order.clear();
+    for (int i = 0; i < (int)m_cpuLights.size(); ++i) {
+        const glm::vec4& pr = m_cpuLights[i].posRadius;
+        order.emplace_back(std::max(0.0f, glm::length(glm::vec3(pr) - pos) - pr.w), i);
+    }
+    const size_t n = std::min(order.size(), (size_t)kCaptureLights);
+    std::partial_sort(order.begin(), order.begin() + n, order.end());
+
+    static std::vector<GPUPointLight> subset;
+    subset.clear();
+    for (size_t k = 0; k < n; ++k) subset.push_back(m_cpuLights[order[k].second]);
+    m_captureLightCount = (int)n;
+
+    if (!m_probeLightSSBO) {
+        glGenBuffers(1, &m_probeLightSSBO);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_probeLightSSBO);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(GPUPointLight) * kCaptureLights, nullptr, GL_DYNAMIC_DRAW);
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_probeLightSSBO);
+    if (n > 0) glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(GPUPointLight) * n, subset.data());
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+}
+
 void RenderSystem::CaptureProbeScene(EntityManager::Query<MeshComponent, Transform>& meshQuery,
-    const EnvironmentSkyComponent& sky, const glm::vec3& pos, float nearPlane, float farPlane)
+    const EnvironmentSkyComponent& sky, const glm::vec3& pos, float nearPlane, float farPlane,
+    int firstFace, int faceCount)
 {
     const auto& rs = RenderSettings::instance();
     const glm::mat4 projection = glm::perspective(glm::radians(90.0f), 1.0f, nearPlane, farPlane);
+    UploadCaptureLights(pos);
 
-    for (int f = 0; f < 6; ++f) {
+    for (int f = firstFace; f < std::min(6, firstFace + faceCount); ++f) {
         const glm::mat4 view = glm::lookAt(pos, pos + kFaceDir[f], kFaceUp[f]);
 
         // Directional shadows fitted to this face's frustum (the frame's cascades follow the camera, they'd cover
@@ -884,16 +975,17 @@ void RenderSystem::CaptureProbeScene(EntityManager::Query<MeshComponent, Transfo
         glDepthMask(GL_TRUE);
 
         // The static scene, lit like the frame (minus SSAO and point light shadows, plus the sky's environment).
-        BindLightingInputs(true);
+        BindLightingInputs(true, pos);
         const ViewFrustum faceFrustum(projection * view);
+        static std::vector<DrawItem> items;   // render thread only; capacity reused
+        items.clear();
         for (auto [entity, meshC, transform] : meshQuery) {
             if (!meshC->enabled || !meshC->mesh || meshC->additive || !meshC->reflectionProbeVisible) continue;
-            if (!faceFrustum.MeshVisible(*meshC->mesh, transform->getModelMatrix())) continue;
-            if (Material* mat = meshC->mesh->getMaterial())
-                SetLightingUniforms(mat, pos, true);
-            meshC->mesh->bindMaterial(transform->getModelMatrix(), view, projection);
-            meshC->mesh->draw();
+            const glm::mat4 model = transform->getModelMatrix();
+            if (!faceFrustum.MeshVisible(*meshC->mesh, model)) continue;
+            items.push_back({ meshC, model });
         }
+        DrawItemsBatched(items, view, projection, pos, false);
         UnbindLightingInputs();
     }
 
@@ -914,12 +1006,12 @@ void RenderSystem::PrefilterCaptureInto(int layer)
     glUseProgram(m_envPrefilterShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_CUBE_MAP, m_envCaptureCube);
-    glUniform1i(glGetUniformLocation(m_envPrefilterShader, "uSource"), 0);
-    glUniform1f(glGetUniformLocation(m_envPrefilterShader, "uSourceSize"), (float)m_envRes);
-    glUniform1i(glGetUniformLocation(m_envPrefilterShader, "uSampleCount"), kPrefilterSamples);
-    const GLint faceLoc = glGetUniformLocation(m_envPrefilterShader, "uFace");
-    const GLint sizeLoc = glGetUniformLocation(m_envPrefilterShader, "uTargetSize");
-    const GLint roughLoc = glGetUniformLocation(m_envPrefilterShader, "uRoughness");
+    glUniform1i(CachedUniformLocation(m_envPrefilterShader, "uSource"), 0);
+    glUniform1f(CachedUniformLocation(m_envPrefilterShader, "uSourceSize"), (float)m_envRes);
+    glUniform1i(CachedUniformLocation(m_envPrefilterShader, "uSampleCount"), kPrefilterSamples);
+    const GLint faceLoc = CachedUniformLocation(m_envPrefilterShader, "uFace");
+    const GLint sizeLoc = CachedUniformLocation(m_envPrefilterShader, "uTargetSize");
+    const GLint roughLoc = CachedUniformLocation(m_envPrefilterShader, "uRoughness");
 
     glBindVertexArray(m_quadVAO);
     for (int mip = 0; mip < m_envMips; ++mip) {
@@ -943,24 +1035,19 @@ void RenderSystem::PrefilterCaptureInto(int layer)
 // Order-2 SH of the capture's radiance (read back from its 32x32 mip), convolved with the clamped cosine and divided by
 // pi so the shader's sum is directly the outgoing radiance of a white Lambert surface: sh_k = A_l / pi * K_k * L_k,
 // with L_k = sum(radiance * K_k * poly_k * solid angle) and the shader evaluating sum(sh_k * poly_k(N)).
-void RenderSystem::ProjectCaptureSH(GPUEnvProbe& out)
+namespace {
+// SH of the n x n RGBA32F texels of the 6 faces (face after face) into out.sh.
+void ComputeCaptureSH(const float* faces, int n, GPUEnvProbe& out)
 {
-    int level = 0, n = m_envRes;
-    while (n > kSHSampleSize) { n >>= 1; ++level; }
-
     // Basis constants K_k and cosine-lobe factors A_l / pi, in the shader's coefficient order:
     // 1, y, z, x, xy, yz, 3z^2 - 1, xz, x^2 - y^2.
     static const double K[9] = { 0.282095, 0.488603, 0.488603, 0.488603, 1.092548, 1.092548, 0.315392, 1.092548, 0.546274 };
     static const double A[9] = { 1.0, 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.25, 0.25, 0.25, 0.25, 0.25 };
 
-    std::vector<float> pixels((size_t)n * n * 4);
     double acc[9][3] = {};
     double weightSum = 0.0;
-
-    glBindTexture(GL_TEXTURE_CUBE_MAP, m_envCaptureCube);
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
     for (int f = 0; f < 6; ++f) {
-        glGetTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, level, GL_RGBA, GL_FLOAT, pixels.data());
+        const float* pixels = faces + (size_t)f * n * n * 4;
         for (int y = 0; y < n; ++y) {
             for (int x = 0; x < n; ++x) {
                 const float u = (x + 0.5f) / n * 2.0f - 1.0f;
@@ -984,11 +1071,109 @@ void RenderSystem::ProjectCaptureSH(GPUEnvProbe& out)
             }
         }
     }
-    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
 
     const double norm = 4.0 * 3.14159265358979 / std::max(weightSum, 1e-9);
     for (int k = 0; k < 9; ++k) {
-        const double s = A[k] * K[k] * K[k] * norm;
-        out.sh[k] = glm::vec4((float)(acc[k][0] * s), (float)(acc[k][1] * s), (float)(acc[k][2] * s), 0.0f);
+        const double sc = A[k] * K[k] * K[k] * norm;
+        out.sh[k] = glm::vec4((float)(acc[k][0] * sc), (float)(acc[k][1] * sc), (float)(acc[k][2] * sc), 0.0f);
     }
+}
+}
+
+void RenderSystem::ProjectCaptureSH(GPUEnvProbe& out)
+{
+    int level = 0, n = m_envRes;
+    while (n > kSHSampleSize) { n >>= 1; ++level; }
+
+    std::vector<float> pixels((size_t)6 * n * n * 4);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, m_envCaptureCube);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    for (int f = 0; f < 6; ++f)
+        glGetTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, level, GL_RGBA, GL_FLOAT, pixels.data() + (size_t)f * n * n * 4);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    ComputeCaptureSH(pixels.data(), n, out);
+}
+
+void RenderSystem::QueueCaptureSH(int layer)
+{
+    int level = 0, n = m_envRes;
+    while (n > kSHSampleSize) { n >>= 1; ++level; }
+
+    if (m_envPendingSH.size() < (size_t)kMaxPendingSH) m_envPendingSH.resize(kMaxPendingSH);
+    PendingSH* slot = nullptr;
+    for (PendingSH& p : m_envPendingSH)
+        if (!p.fence) { slot = &p; break; }
+    if (!slot) {
+        // All in flight (only if many captures finish within a frame or two): finish the oldest now.
+        slot = &m_envPendingSH[0];
+        for (PendingSH& p : m_envPendingSH)
+            if (p.seq < slot->seq) slot = &p;
+        FinishCaptureSH(*slot, true);
+    }
+
+    const GLsizeiptr bytes = (GLsizeiptr)6 * n * n * 4 * sizeof(float);
+    if (!slot->pbo) glGenBuffers(1, &slot->pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, slot->pbo);
+    if (slot->bytes < bytes) {
+        glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
+        slot->bytes = bytes;
+    }
+    // With a pack buffer bound, glGetTexImage only queues a GPU copy (the pointer is an offset into the buffer).
+    glBindTexture(GL_TEXTURE_CUBE_MAP, m_envCaptureCube);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    for (int f = 0; f < 6; ++f)
+        glGetTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, level, GL_RGBA, GL_FLOAT,
+            (void*)((size_t)f * n * n * 4 * sizeof(float)));
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    slot->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    slot->layer = layer;
+    slot->n = n;
+    slot->setHash = m_envProbeSetHash;
+    slot->seq = ++m_envPendingSeq;
+}
+
+void RenderSystem::FinishCaptureSH(PendingSH& p, bool wait)
+{
+    if (!p.fence) return;
+    const GLenum r = glClientWaitSync(p.fence, wait ? GL_SYNC_FLUSH_COMMANDS_BIT : 0,
+        wait ? GLuint64(1000000000) : GLuint64(0));
+    if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) {
+        if (!wait) return;   // not done yet: next frame
+    }
+    glDeleteSync(p.fence);
+    p.fence = nullptr;
+
+    // Only if the layer still holds the probe it was captured for.
+    if (p.setHash != m_envProbeSetHash || p.layer <= 0 || p.layer >= (int)m_envProbeData.size()) return;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, p.pbo);
+    const GLsizeiptr bytes = (GLsizeiptr)6 * p.n * p.n * 4 * sizeof(float);
+    if (const void* data = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, GL_MAP_READ_BIT)) {
+        ComputeCaptureSH(static_cast<const float*>(data), p.n, m_envProbeData[p.layer]);
+        m_envProbeHasSH[p.layer] = true;
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+}
+
+void RenderSystem::PollCaptureSH(bool waitAll)
+{
+    // Oldest first, so a layer captured twice ends with its newest SH.
+    std::vector<PendingSH*> order;
+    for (PendingSH& p : m_envPendingSH) if (p.fence) order.push_back(&p);
+    std::sort(order.begin(), order.end(), [](const PendingSH* a, const PendingSH* b) { return a->seq < b->seq; });
+    for (PendingSH* p : order) {
+        FinishCaptureSH(*p, waitAll);
+        if (p->fence) break;   // later ones can't be done before this one
+    }
+}
+
+void RenderSystem::ReleasePendingSH()
+{
+    for (PendingSH& p : m_envPendingSH) {
+        if (p.fence) glDeleteSync(p.fence);
+        if (p.pbo) glDeleteBuffers(1, &p.pbo);
+    }
+    m_envPendingSH.clear();
 }

@@ -31,12 +31,37 @@ static_assert(std::is_same_v<ALuint, uint32_t> && std::is_same_v<ALint, int32_t>
 #include <cstdio>
 #include <cstring>
 #include <unordered_set>
+#include <unordered_map>
 #include <string>
 
 #define DR_WAV_IMPLEMENTATION
 #include "dr_wav.h"
 
-class AudioSystem : public ISystem {
+// Declarations only: the implementation is compiled in OpenAL/StbVorbis.cpp, on its own (it defines macros such as
+// C, L, R and malloc that must not leak into anything else).
+#define STB_VORBIS_HEADER_ONLY
+#include "stb_vorbis.c"
+#undef STB_VORBIS_HEADER_ONLY
+
+// What the audio thread needs from one render frame: the listener and every AudioSourceComponent with its position.
+// Built by the render thread at the end of its frame, while it already holds the world's EntityManager mutex
+// (AudioManager::PublishFrame); the audio thread then never touches the ECS (it used to take that mutex every tick and
+// wait out whole render frames, 10-30 ms, for it). `owner` is the EntityManager it came from.
+struct AudioFrameSnapshot {
+    const void* owner = nullptr;
+    bool hasListener = false;
+    glm::vec3 listenerPos{ 0.0f };
+    glm::vec3 listenerRot{ 0.0f };   // degrees, as Transform::getRotation
+    struct Source {
+        Entity entity;
+        AudioSourceComponent desc;   // the game-side fields; `play` = a play request since the last snapshot
+        glm::vec3 pos;
+    };
+    std::vector<Source> sources;
+};
+
+// Runs on the audio thread only (AudioManager). Not part of any ECS world: it works from AudioFrameSnapshots.
+class AudioSystem {
 public:
 
     AudioSystem() {
@@ -115,20 +140,18 @@ public:
     }
 
     // Switch to whatever OpenAL considers the effective default device (via enumeration fallback).
-    // em must be passed so source offsets can be saved before shutdownOpenAL destroys the context.
-    bool SwitchToDefaultDevice(EntityManager* em = nullptr) {
+    bool SwitchToDefaultDevice() {
         std::string defaultDevice = GetEffectiveDefaultDevice();
         if (defaultDevice.empty()) {
             Debug::Warning("AudioSystem") << "No effective default device available to switch to.\n";
             return false;
         }
-        return ChangeOutputDevice(defaultDevice, em);
+        return ChangeOutputDevice(defaultDevice);
     }
 
     // Change to a device by name. If open fails, attempts to open NULL (implementation default).
-    // em must be passed so looping source offsets can be saved BEFORE shutdownOpenAL is called.
-    // Without em the offsets would be saved after the AL context is gone and would always be 0.
-    bool ChangeOutputDevice(const std::string& deviceName, EntityManager* em = nullptr) {
+    // Looping source offsets are saved (from the mirror) BEFORE shutdownOpenAL is called: after it they'd always be 0.
+    bool ChangeOutputDevice(const std::string& deviceName) {
 
         // Use musicPlaying instead of AL source state: a device unplug can silently stop the source before we get here.
         bool wasMusicPlaying = musicPlaying && !lastMusicFile.empty();
@@ -143,32 +166,31 @@ public:
         // source was stopped by the device disconnect.
         ALint savedMusicOffset = 0;
         if (musicSource && !savedMusicFile.empty()) {
-            alGetSourcei(musicSource, AL_SAMPLE_OFFSET, &savedMusicOffset);
+            if (musicVorbis) savedMusicOffset = static_cast<ALint>(StreamPositionFrames());
+            else alGetSourcei(musicSource, AL_SAMPLE_OFFSET, &savedMusicOffset);
         }
 
-        // Save looping source offsets before shutdownOpenAL destroys the context and clears activeAudioEntities.
-        if (em) {
-            auto sourceQuery = em->CreateQuery<AudioSourceComponent, Transform>();
-            for (auto [ent, audio, t] : sourceQuery) {
-                if (audio->initialized) {
-                    if (audio->loop) {
-                        alGetSourcei(audio->source, AL_SAMPLE_OFFSET, &audio->savedSampleOffset);
-                    }
-                    else {
-                        audio->savedSampleOffset = 0;
-                    }
-                    // Mark uninitialized now. We do NOT call cleanupSource here because
-                    // shutdownOpenAL is about to destroy the entire context — calling
-                    // alDeleteSources on a dying context causes errors and is unnecessary.
-                    audio->initialized = false;
-                    audio->source = 0;
-                    audio->buffer = 0;
+        // Save looping source offsets before shutdownOpenAL destroys the context.
+        for (auto& [ent, m] : mirror) {
+            AudioSourceComponent& audio = m.ac;
+            if (audio.initialized) {
+                if (audio.loop) {
+                    alGetSourcei(audio.source, AL_SAMPLE_OFFSET, &audio.savedSampleOffset);
                 }
+                else {
+                    audio.savedSampleOffset = 0;
+                }
+                // Mark uninitialized now. We do NOT call cleanupSource here because
+                // shutdownOpenAL is about to destroy the entire context — calling
+                // alDeleteSources on a dying context causes errors and is unnecessary.
+                audio.initialized = false;
+                audio.source = 0;
+                audio.buffer = 0;
             }
         }
 
         // Shutdown current device (music state + entity source state already saved above).
-        shutdownOpenAL(); // also clears activeAudioEntities
+        shutdownOpenAL();
 
         // Try to open requested device.
         ALCdevice* newDevice = alcOpenDevice(deviceName.c_str());
@@ -220,15 +242,8 @@ public:
         initMusicSource();
         initSourcePool();
 
-        // FIX 2 (continued): Repopulate activeAudioEntities so Update's section 4
-        // sees all entities and re-initializes their sources on the new device.
-        // shutdownOpenAL cleared the set, so we rebuild it from the entity manager.
-        if (em) {
-            auto sourceQuery = em->CreateQuery<AudioSourceComponent, Transform>();
-            for (auto [ent, audio, t] : sourceQuery) {
-                activeAudioEntities.insert(ent);
-            }
-        }
+        // The mirror kept every source's record (now uninitialized, loops with their offset): Update re-initializes them
+        // on the new device.
 
         needsReinit = true;
 
@@ -237,11 +252,8 @@ public:
         // guard (if !lastMusicFile.empty()) stays consistent on any future swap.
         if (!savedMusicFile.empty()) {
             lastMusicFile = savedMusicFile; // pre-restore so shutdownOpenAL guard is correct
-            PlayMusic(savedMusicFile, savedMusicLoop);
-            // Seek back to where we were before the swap so music resumes mid-track.
-            if (savedMusicOffset > 0) {
-                alSourcei(musicSource, AL_SAMPLE_OFFSET, savedMusicOffset);
-            }
+            // Back to where we were before the swap so music resumes mid-track.
+            PlayMusic(savedMusicFile, savedMusicLoop, savedMusicOffset);
             // If music was not playing before the swap, stop it again after reload.
             if (!wasMusicPlaying) {
                 alSourceStop(musicSource);
@@ -252,8 +264,31 @@ public:
         return true;
     }
 
-    void PlayMusic(const std::string& file, bool loop = true)
+    // OGG Vorbis files stream (a few small buffers refilled by UpdateMusic); anything else is decoded whole into one
+    // buffer, as WAV music always was. startFrame: where to resume (a device swap).
+    void PlayMusic(const std::string& file, bool loop = true, int64_t startFrame = 0)
     {
+        if (IsStreamedMusic(file)) {
+            // Leaving a whole-buffer track: give its buffer back.
+            if (musicBuffer != 0) {
+                alSourceStop(musicSource);
+                alSourcei(musicSource, AL_BUFFER, 0);
+                AssetManager::instance().unloadAsset<MusicBuffer>(lastMusicFile);
+                musicBuffer = 0;
+            }
+            StopMusic();
+            if (StartMusicStream(file, loop, startFrame)) {
+                lastMusicFile = file;
+                lastMusicLoop = loop;
+                musicPlaying = true;
+                Debug::Info("AudioSystem") << "Music streaming: " << file << "\n";
+            }
+            return;
+        }
+        // Leaving a stream for a whole-buffer track.
+        StopMusicStream();
+        alSourcei(musicSource, AL_LOOPING, loop ? AL_TRUE : AL_FALSE);
+
         // Step 1: Acquire new buffer FIRST
         auto reqBuffer =
             AssetManager::instance().loadAsset<MusicBuffer>(file);
@@ -298,6 +333,7 @@ public:
         lastMusicLoop = loop;
         musicPlaying = true; // track playing state independently of AL source state
 
+        if (startFrame > 0) alSourcei(musicSource, AL_SAMPLE_OFFSET, static_cast<ALint>(startFrame));
         alSourcePlay(musicSource);
 
         Debug::Info("AudioSystem")
@@ -306,6 +342,7 @@ public:
 
 
     void StopMusic() {
+        StopMusicStream();
         if (musicSource) alSourceStop(musicSource);
         musicPlaying = false;
         // FIX: also zero musicBuffer so shutdownOpenAL's guard (if !lastMusicFile.empty())
@@ -327,14 +364,10 @@ public:
         return musicVolume * channels.GetVolume(AudioChannel::MUSIC);
     }
 
-    void Update(EntityManager& entityManager,
-        std::vector<EventEntry>&,
-        bool,
-        float deltaTime) override
+    // One audio tick from the latest render frame's snapshot. Entities to destroy (finished fire-and-forget one-shots,
+    // pendingToDestroy) are appended to destroyOut; the render thread destroys them (AudioManager::PublishFrame).
+    void Update(const AudioFrameSnapshot& snap, float deltaTime, std::vector<Entity>& destroyOut)
     {
-
-        entityManager.acquireMutex();
-
         // 0. CHECK FOR DEVICE CHANGES. Throttled: listing the devices makes OpenAL Soft probe every endpoint, too costly
         // to do on every 60 Hz tick, and a plug/unplug noticed half a second later is fine.
         deviceCheckTimer -= deltaTime;
@@ -342,16 +375,14 @@ public:
             deviceCheckTimer = DEVICE_CHECK_INTERVAL;
             if (HasDeviceChanged()) {
                 Debug::Info("AudioSystem") << "Default audio device changed (effective). Switching to it.\n";
-                // FIX: Pass entityManager so ChangeOutputDevice can save looping source
-                // offsets before shutdownOpenAL destroys the AL context.
-                SwitchToDefaultDevice(&entityManager);
+                SwitchToDefaultDevice();
             }
         }
 
         // 0b. OUTPUT MODE CHANGED IN THE SETTINGS (speakers/headphones...): reset the device in place.
         applyOutputMode();
 
-        // 1. REINITIALIZE AFTER DEVICE CHANGE (offsets/entities already restored by ChangeOutputDevice; section 4 re-initializes each source)
+        // 1. REINITIALIZE AFTER DEVICE CHANGE (offsets restored by ChangeOutputDevice; section 4 re-initializes each source)
         if (needsReinit) {
             needsReinit = false;
         }
@@ -363,15 +394,46 @@ public:
             alSourcef(musicSource, AL_GAIN, MusicGain());
         }
 
-        // 2. CLEANUP DELETED ENTITIES
-        for (auto it = activeAudioEntities.begin(); it != activeAudioEntities.end(); ) {
-            if (!entityManager.IsEntityValid(*it)) {
-                // Entity was deleted, cleanup its audio component if any (safety)
-                auto* audio = entityManager.GetComponent<AudioSourceComponent>(*it);
-                if (audio && audio->initialized) {
-                    cleanupSource(*audio);
-                }
-                it = activeAudioEntities.erase(it);
+        // Another world's snapshot (scene switch): the previous world's sources go.
+        if (snap.owner != mirrorOwner) {
+            FlushOwner(mirrorOwner);
+            mirrorOwner = snap.owner;
+        }
+
+        // 2. CLEANUP ENTITIES GONE FROM THE WORLD (not in this snapshot)
+        ++mirrorEpoch;
+        for (const AudioFrameSnapshot::Source& src : snap.sources) {
+            auto it = mirror.find(src.entity);
+            if (it != mirror.end() && it->second.ac.filePath != src.desc.filePath) {
+                // The id was reused by another sound since the last snapshot.
+                cleanupSource(it->second.ac);
+                mirror.erase(it);
+                it = mirror.end();
+            }
+            if (it == mirror.end()) {
+                MirrorSource m;
+                m.ac.filePath = src.desc.filePath;
+                it = mirror.emplace(src.entity, std::move(m)).first;
+            }
+            MirrorSource& m = it->second;
+            m.epoch = mirrorEpoch;
+            m.pos = src.pos;
+            // Game-side fields from the snapshot; the AL handles and the saved offset stay the mirror's own.
+            m.ac.loop = src.desc.loop;
+            m.ac.gain = src.desc.gain;
+            m.ac.pitch = src.desc.pitch;
+            m.ac.referenceDistance = src.desc.referenceDistance;
+            m.ac.maxDistance = src.desc.maxDistance;
+            m.ac.rolloffFactor = src.desc.rolloffFactor;
+            m.ac.channel = src.desc.channel;
+            m.ac.destroyOnFinish = src.desc.destroyOnFinish;
+            m.ac.pendingToDestroy = src.desc.pendingToDestroy;
+            m.ac.play = m.ac.play || src.desc.play;   // a request waits until a source is free
+        }
+        for (auto it = mirror.begin(); it != mirror.end(); ) {
+            if (it->second.epoch != mirrorEpoch) {
+                cleanupSource(it->second.ac);
+                it = mirror.erase(it);
             }
             else {
                 ++it;
@@ -379,25 +441,17 @@ public:
         }
 
         // 3. LISTENER UPDATE
-        Transform* listenerT = nullptr;
-
-        auto listenerQuery = entityManager.CreateQuery<AudioListenerComponent, Transform>();
-        for (auto [ent, listener, t] : listenerQuery) {
-            listenerT = t;
-            break;
-        }
-
-        if (listenerT) {
-            setListenerFromTransform(*listenerT);
-
-            glm::vec3 lp = listenerT->getPosition();
-            glm::vec3 lr = listenerT->getRotation();
+        if (snap.hasListener) {
+            Transform listenerT{};
+            listenerT.setPosition(snap.listenerPos);
+            listenerT.setRotation(snap.listenerRot);
+            setListenerFromTransform(listenerT);
         }
 
         // 4. 3D SOURCES
-        auto sourceQuery = entityManager.CreateQuery<AudioSourceComponent, Transform>();
-
-        for (auto [ent, audio, t] : sourceQuery) {
+        for (auto it = mirror.begin(); it != mirror.end(); ) {
+            const Entity ent = it->first;
+            AudioSourceComponent* audio = &it->second.ac;
 
             if (audio->initialized) {
                 ALint state;
@@ -406,9 +460,12 @@ public:
                 // AUTO-CLEANUP FINISHED ONE-SHOTS
                 if (state == AL_STOPPED && !audio->loop) {
                     cleanupSource(*audio);
-                    activeAudioEntities.erase(ent);
-                    if (audio->destroyOnFinish || audio->pendingToDestroy)
-                        entityManager.DestroyEntity(ent);
+                    if (audio->destroyOnFinish || audio->pendingToDestroy) {
+                        destroyOut.push_back(ent);
+                        it = mirror.erase(it);
+                        continue;
+                    }
+                    ++it;
                     continue;
                 }
             }
@@ -419,7 +476,6 @@ public:
             const bool wantsSource = audio->play || audio->loop || audio->savedSampleOffset > 0;
             if (!audio->initialized && wantsSource) {
                 initializeSource(*audio);
-                activeAudioEntities.insert(ent);
 
                 // After a device swap, looping sources resume from their saved position.
                 // savedSampleOffset is 0 for one-shots (they wait for audio->play as normal).
@@ -431,19 +487,20 @@ public:
                 }
             }
 
-            // Init failed (no free source, bad WAV): source is 0 and every AL call below would raise AL_INVALID_NAME. That
-            // sticky error made the next WAV load fail too, which left another source at 0, and so on every tick: a
-            // self-sustaining cascade that re-decoded WAVs while holding this EntityManager's mutex and froze the render
-            // thread. Skip it and retry next tick; `play` stays set so a one-shot still sounds once a source frees up.
+            // Init failed (no free source, bad WAV): source is 0 and every AL call below would raise AL_INVALID_NAME, a
+            // sticky error that made the next WAV load fail too (a self-sustaining cascade). Skip it and retry next tick;
+            // `play` stays set so a one-shot still sounds once a source frees up.
             if (!audio->initialized) {
-                if (audio->pendingToDestroy)
-                    entityManager.DestroyEntity(ent);
+                if (audio->pendingToDestroy) {
+                    destroyOut.push_back(ent);
+                    it = mirror.erase(it);
+                    continue;
+                }
+                ++it;
                 continue;
             }
 
-            updateSourceTransform(*audio, *t);
-
-            glm::vec3 sp = t->getPosition();
+            updateSourceTransform(*audio, it->second.pos);
 
             // Attenuation from the component every tick (pool sources are shared, and the game may tune them live).
             alSourcef(audio->source, AL_REFERENCE_DISTANCE, audio->referenceDistance);
@@ -467,12 +524,48 @@ public:
             if (audio->pendingToDestroy)
             {
                 cleanupSource(*audio);
-                entityManager.DestroyEntity(ent);
+                destroyOut.push_back(ent);
+                it = mirror.erase(it);
+                continue;
             }
+            ++it;
+        }
+    }
+
+    // Releases every source of `owner`'s world (scene closing). Null owner: nothing.
+    void FlushOwner(const void* owner)
+    {
+        if (!owner || owner != mirrorOwner) return;
+        for (auto& [ent, m] : mirror) cleanupSource(m.ac);
+        mirror.clear();
+        mirrorOwner = nullptr;
+    }
+
+    const void* MirrorOwner() const { return mirrorOwner; }
+
+    // Every audio tick, with or without a world: refills the music stream's buffers as they finish playing.
+    void UpdateMusic()
+    {
+        if (!musicVorbis || !musicSource) return;
+
+        ALint processed = 0;
+        alGetSourcei(musicSource, AL_BUFFERS_PROCESSED, &processed);
+        while (processed-- > 0) {
+            ALuint buf = 0;
+            alSourceUnqueueBuffers(musicSource, 1, &buf);
+            ALint bytes = 0;
+            alGetBufferi(buf, AL_SIZE, &bytes);
+            streamFramesDone += bytes / (2 * std::max(streamChannels, 1));
+            if (FillStreamBuffer(buf))
+                alSourceQueueBuffers(musicSource, 1, &buf);
         }
 
-
-        entityManager.releaseMutex();
+        // Ran dry (the thread stalled longer than the queue lasts) while there is still music: start it again.
+        ALint state = 0, queued = 0;
+        alGetSourcei(musicSource, AL_SOURCE_STATE, &state);
+        alGetSourcei(musicSource, AL_BUFFERS_QUEUED, &queued);
+        if (musicPlaying && state != AL_PLAYING && queued > 0)
+            alSourcePlay(musicSource);
     }
 
     // SOURCE LIFECYCLE (public so AudioManager can call them directly when
@@ -532,21 +625,13 @@ public:
         ac.buffer = 0;
     }
 
-    // Like cleanupSource but also untracks the entity; use when iterating the ECS externally (e.g. AudioManager::FlushEntities).
-    void cleanupSourceAndUntrack(AudioSourceComponent& ac, Entity ent)
-    {
-        cleanupSource(ac);
-        activeAudioEntities.erase(ent);
-    }
 
     // Updates the AL source position from the entity's Transform.
     // Engine is Z-up right-handed; OpenAL is Y-up right-handed.
     // Remap: OpenAL(x, y, z) = Engine(x, z, -y)
-    void updateSourceTransform(AudioSourceComponent& ac, const Transform& t)
+    void updateSourceTransform(AudioSourceComponent& ac, const glm::vec3& newPos)
     {
         if (!ac.initialized) return;
-
-        glm::vec3 newPos = t.getPosition();
 
         auto toAL = [](glm::vec3 v) -> glm::vec3 {
             return { v.x, v.z, -v.y };
@@ -560,21 +645,19 @@ public:
     // `keep`: the EntityManager of a client that stays live (the scene being switched TO), or null. Its initialized
     // sources are left alone: this runs after the new client is already active, and wiping them left its components
     // marked initialized on sources the pool had handed back out (shared sources, double releases, buffer ref-counts off).
-    void StopAllSources(EntityManager* keep = nullptr)
+    void StopAllSources(const void* keep = nullptr)
     {
         std::unordered_set<ALuint> keptSources;
-        std::unordered_set<Entity> keptEntities;
 
-        if (keep) {
-            keep->acquireMutex();
-            auto sourceQuery = keep->CreateQuery<AudioSourceComponent, Transform>();
-            for (auto [ent, audio, t] : sourceQuery) {
-                if (audio->initialized && audio->source != 0) {
-                    keptSources.insert(audio->source);
-                    keptEntities.insert(ent);
-                }
-            }
-            keep->releaseMutex();
+        if (keep && keep == mirrorOwner) {
+            for (auto& [ent, m] : mirror)
+                if (m.ac.initialized && m.ac.source != 0)
+                    keptSources.insert(m.ac.source);
+        }
+        else {
+            // Not the live world's: its records point at sources about to be stopped.
+            mirror.clear();
+            mirrorOwner = nullptr;
         }
 
         for (size_t i = 0; i < sourcePool.size(); ++i)
@@ -596,9 +679,6 @@ public:
             }
         }
 
-        // Entities of the closing client no longer exist; keep only the live client's so Update() still cleans those up.
-        activeAudioEntities = std::move(keptEntities);
-
         Debug::Info("AudioSystem") << "SFX sources stopped and pool reset (kept " << keptSources.size() << " live)\n";
     }
 
@@ -611,8 +691,11 @@ private:
     // Track opened device name (most reliable way to know what we opened)
     std::string currentDeviceName;
 
-    // Entities with active audio so we can cleanup/reinit on device change
-    std::unordered_set<Entity> activeAudioEntities;
+    // The audio thread's own copy of the current world's sources (snapshot fields + the AL handles), by entity.
+    struct MirrorSource { AudioSourceComponent ac; glm::vec3 pos{ 0.0f }; uint64_t epoch = 0; };
+    std::unordered_map<Entity, MirrorSource> mirror;
+    const void* mirrorOwner = nullptr;   // the EntityManager those entities belong to
+    uint64_t mirrorEpoch = 0;
     bool needsReinit = false;
 
     // music state for restart
@@ -747,6 +830,10 @@ private:
     }
 
     void shutdownOpenAL() {
+        // 0. The music stream's buffers and decoder (needs the context alive).
+        const bool wasStream = musicVorbis != nullptr;
+        StopMusicStream();
+
         // 1. Stop and delete the music source
         if (musicSource) {
             alSourceStop(musicSource);
@@ -756,13 +843,13 @@ private:
 
         // 2. Release music buffer via AssetManager (never delete manually!)
         if (!lastMusicFile.empty()) {
-            AssetManager::instance().unloadAsset<MusicBuffer>(lastMusicFile);
+            if (!wasStream) AssetManager::instance().unloadAsset<MusicBuffer>(lastMusicFile);
             lastMusicFile.clear();
             musicBuffer = 0;
         }
 
-        // 3. Release all active entity sources (components already reset by ChangeOutputDevice; buffers are owned by AssetManager, never delete manually).
-        activeAudioEntities.clear();
+        // 3. Entity sources: their records were reset by ChangeOutputDevice (buffers are owned by AssetManager, never
+        // delete manually).
 
         // 4. Flush all ALuint assets from AssetManager.
         // Required before context/device destruction so OpenAL doesn't see dangling buffers.
@@ -820,6 +907,118 @@ private:
     ALuint musicSource = 0;
     ALuint musicBuffer = 0;
     float  musicVolume = 1.0f;
+
+    // ---- Streamed music (OGG Vorbis). The compressed file stays in memory (BlobData, ~7 MB instead of the ~65 MB WAV
+    // decoded into one buffer) and kStreamBuffers buffers of kStreamFrames frames each (~1.4 s in all at 48 kHz) are
+    // decoded ahead and queued on musicSource, refilled as they finish (UpdateMusic, every audio tick).
+    static constexpr int kStreamBuffers = 4;
+    static constexpr int kStreamFrames = 16384;
+    stb_vorbis* musicVorbis = nullptr;
+    std::shared_ptr<const std::vector<uint8_t>> musicBytes;
+    std::string musicStreamFile;
+    ALuint streamBuffers[kStreamBuffers] = {};
+    int    streamChannels = 0;
+    int    streamRate = 0;
+    bool   streamLoop = true;
+    int64_t streamFramesDone = 0;   // frames of the buffers already played (for a resume after a device swap)
+    std::vector<short> streamScratch;
+
+    static bool IsStreamedMusic(const std::string& file)
+    {
+        return file.size() > 4 && (file.compare(file.size() - 4, 4, ".ogg") == 0 || file.compare(file.size() - 4, 4, ".OGG") == 0);
+    }
+
+    int64_t StreamPositionFrames()
+    {
+        ALint offset = 0;
+        if (musicSource) alGetSourcei(musicSource, AL_SAMPLE_OFFSET, &offset);
+        const int64_t total = musicVorbis ? stb_vorbis_stream_length_in_samples(musicVorbis) : 0;
+        const int64_t pos = streamFramesDone + offset;
+        return total > 0 ? pos % total : pos;
+    }
+
+    // Decodes the next kStreamFrames frames into buf; at the end of the file, back to the start when looping. False
+    // when there is nothing left (not looping).
+    bool FillStreamBuffer(ALuint buf)
+    {
+        if (!musicVorbis) return false;
+        streamScratch.resize(static_cast<size_t>(kStreamFrames) * streamChannels);
+        int frames = 0;
+        bool rewound = false;
+        while (frames < kStreamFrames) {
+            const int got = stb_vorbis_get_samples_short_interleaved(musicVorbis, streamChannels,
+                streamScratch.data() + static_cast<size_t>(frames) * streamChannels,
+                (kStreamFrames - frames) * streamChannels);
+            if (got > 0) { frames += got; rewound = false; continue; }
+            // End of the file: done, or (looping) from the start; a file that yields nothing even from there ends too.
+            if (!streamLoop || rewound) break;
+            stb_vorbis_seek_start(musicVorbis);
+            rewound = true;
+        }
+        if (frames == 0) return false;
+        const ALenum format = (streamChannels == 1) ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16;
+        alBufferData(buf, format, streamScratch.data(), frames * streamChannels * static_cast<int>(sizeof(short)), streamRate);
+        return true;
+    }
+
+    bool StartMusicStream(const std::string& file, bool loop, int64_t startFrame)
+    {
+        auto blob = AssetManager::instance().loadAsset<BlobData>(file);
+        if (!blob || !blob->bytes || blob->bytes->empty()) {
+            Debug::Error("AudioSystem") << "Failed to load music: " << file << "\n";
+            return false;
+        }
+        int err = 0;
+        stb_vorbis* v = stb_vorbis_open_memory(blob->bytes->data(), static_cast<int>(blob->bytes->size()), &err, nullptr);
+        if (!v) {
+            AssetManager::instance().unloadAsset<BlobData>(file);
+            Debug::Error("AudioSystem") << "Not a valid OGG Vorbis file: " << file << " (stb_vorbis error " << err << ")\n";
+            return false;
+        }
+        const stb_vorbis_info info = stb_vorbis_get_info(v);
+        if (info.channels < 1 || info.channels > 2) {
+            stb_vorbis_close(v);
+            AssetManager::instance().unloadAsset<BlobData>(file);
+            Debug::Error("AudioSystem") << "Music must be mono or stereo: " << file << "\n";
+            return false;
+        }
+
+        musicVorbis = v;
+        musicBytes = blob->bytes;
+        musicStreamFile = file;
+        streamChannels = info.channels;
+        streamRate = static_cast<int>(info.sample_rate);
+        streamLoop = loop;
+        streamFramesDone = 0;
+        if (startFrame > 0 && stb_vorbis_seek(musicVorbis, static_cast<unsigned int>(startFrame)))
+            streamFramesDone = startFrame;
+
+        alSourceStop(musicSource);
+        alSourcei(musicSource, AL_BUFFER, 0);
+        alSourcei(musicSource, AL_LOOPING, AL_FALSE);   // the stream loops itself
+        alSourcef(musicSource, AL_GAIN, MusicGain());
+        alGenBuffers(kStreamBuffers, streamBuffers);
+        for (ALuint b : streamBuffers)
+            if (FillStreamBuffer(b)) alSourceQueueBuffers(musicSource, 1, &b);
+        alSourcePlay(musicSource);
+        return true;
+    }
+
+    void StopMusicStream()
+    {
+        if (!musicVorbis) return;
+        if (musicSource) {
+            alSourceStop(musicSource);
+            alSourcei(musicSource, AL_BUFFER, 0);   // unqueues everything
+        }
+        alDeleteBuffers(kStreamBuffers, streamBuffers);
+        for (ALuint& b : streamBuffers) b = 0;
+        stb_vorbis_close(musicVorbis);
+        musicVorbis = nullptr;
+        musicBytes.reset();
+        AssetManager::instance().unloadAsset<BlobData>(musicStreamFile);
+        musicStreamFile.clear();
+    }
     bool   musicPlaying = false; // tracks intent, not AL source state
 
     void initMusicSource() {

@@ -1,25 +1,29 @@
-#include "CollisionSystem.hpp"
+﻿#include "CollisionSystem.hpp"
 #include "CircleCollider2D.hpp"
 #include "BoxCollider2D.hpp"
 #include "SphereCollider3D.hpp"
 #include "BoxCollider3D.hpp"
 #include "CollisionHelpers.hpp"
-#include <iostream>
+#include <algorithm>
 
 void CollisionSystem::Update(EntityManager& entityManager, std::vector<EventEntry>& events, bool isServer, float deltaTime) {
     currentCollisions.clear();
     currentTriggers.clear();
 
-    std::vector<std::pair<Entity, ICollider*>> colliders2D;
-    std::vector<std::pair<Entity, ICollider*>> colliders3D;
+    // Members, not locals: their capacity is reused every tick instead of reallocated.
+    colliders2D.clear();
+    colliders3D.clear();
+    transforms2D.clear();
+    transforms3D.clear();
 
     auto query2D = entityManager.CreateQuery<CircleCollider2D, Transform>();
     for (auto [entity, collider, transform] : query2D) {
         if (!collider->isEnabled) continue;
 
         collider->transform = transform;
-        
+
         colliders2D.push_back({entity, collider});
+        transforms2D.push_back(transform);
     }
 
     auto query2DBox = entityManager.CreateQuery<BoxCollider2D, Transform>();
@@ -27,8 +31,9 @@ void CollisionSystem::Update(EntityManager& entityManager, std::vector<EventEntr
         if (!collider->isEnabled) continue;
 
         collider->transform = transform;
-        
+
         colliders2D.push_back({entity, collider});
+        transforms2D.push_back(transform);
     }
     
     auto query3D = entityManager.CreateQuery<SphereCollider3D, Transform>();
@@ -36,8 +41,9 @@ void CollisionSystem::Update(EntityManager& entityManager, std::vector<EventEntr
         if (!collider->isEnabled) continue;
 
         collider->transform = transform;
-        
+
         colliders3D.push_back({entity, collider});
+        transforms3D.push_back(transform);
     }
 
     auto query3DBox = entityManager.CreateQuery<BoxCollider3D, Transform>();
@@ -45,14 +51,44 @@ void CollisionSystem::Update(EntityManager& entityManager, std::vector<EventEntr
         if (!collider->isEnabled) continue;
 
         collider->transform = transform;
-        
+
         colliders3D.push_back({entity, collider});
+        transforms3D.push_back(transform);
     }
     
-    for (size_t i = 0; i < colliders2D.size(); i++) {
-        auto [entityA, colliderA] = colliders2D[i];
+    // Broad phase (2D): sweep and prune along X with a Y overlap test. Every 2D narrow phase (circle/box, box/box) works
+    // on the same axis-aligned bounds as GetMin/GetMax, so pairs whose bounds don't touch can never collide and are
+    // skipped without a virtual call. Inclusive comparisons: box-box counts touching edges as a hit. Candidates are
+    // then sorted by (i, j), the order of the old all-pairs loop, so the callbacks fire in exactly the same order (the
+    // simulation must stay deterministic between client prediction and server). ~350 colliders (ships, bullets, walls):
+    // from ~60k pairs per tick to the few hundred whose bounds overlap.
+    {
+        const size_t n = colliders2D.size();
+        proxies2D.clear();
+        proxies2D.reserve(n);
+        for (size_t i = 0; i < n; i++) {
+            const ICollider2D* c = static_cast<const ICollider2D*>(colliders2D[i].second);
+            proxies2D.push_back({ c->GetMin(), c->GetMax(), static_cast<uint32_t>(i) });
+        }
+        std::sort(proxies2D.begin(), proxies2D.end(), [](const Proxy2D& a, const Proxy2D& b) {
+            return a.mn.x < b.mn.x || (a.mn.x == b.mn.x && a.index < b.index);
+        });
 
-        for (size_t j = i + 1; j < colliders2D.size(); j++) {
+        candidatePairs.clear();
+        for (size_t a = 0; a < proxies2D.size(); a++) {
+            const Proxy2D& pa = proxies2D[a];
+            for (size_t b = a + 1; b < proxies2D.size(); b++) {
+                const Proxy2D& pb = proxies2D[b];
+                if (pb.mn.x > pa.mx.x) break;   // sorted by min x: nothing further can overlap pa on X
+                if (pb.mx.y < pa.mn.y || pb.mn.y > pa.mx.y) continue;
+                candidatePairs.push_back(pa.index < pb.index
+                    ? std::make_pair(pa.index, pb.index) : std::make_pair(pb.index, pa.index));
+            }
+        }
+        std::sort(candidatePairs.begin(), candidatePairs.end());
+
+        for (const auto& [i, j] : candidatePairs) {
+            auto [entityA, colliderA] = colliders2D[i];
             auto [entityB, colliderB] = colliders2D[j];
 
             if (!colliderA->CanCollideWith(colliderB->layer) ||
@@ -60,13 +96,8 @@ void CollisionSystem::Update(EntityManager& entityManager, std::vector<EventEntr
                 continue;
             }
 
-            ICollider2D* col2DA = dynamic_cast<ICollider2D*>(colliderA);
-            ICollider2D* col2DB = dynamic_cast<ICollider2D*>(colliderB);
-
-            Transform* transformA = entityManager.GetComponent<Transform>(entityA);
-            Transform* transformB = entityManager.GetComponent<Transform>(entityB);
-            CheckCollision(entityA, colliderA, transformA,
-                          entityB, colliderB, transformB);
+            CheckCollision(entityA, colliderA, transforms2D[i],
+                          entityB, colliderB, transforms2D[j]);
         }
     }
 
@@ -81,13 +112,8 @@ void CollisionSystem::Update(EntityManager& entityManager, std::vector<EventEntr
                 continue;
             }
 
-            ICollider3D* col3DA = dynamic_cast<ICollider3D*>(colliderA);
-            ICollider3D* col3DB = dynamic_cast<ICollider3D*>(colliderB);
-
-            Transform* transformA = entityManager.GetComponent<Transform>(entityA);
-            Transform* transformB = entityManager.GetComponent<Transform>(entityB);
-            CheckCollision(entityA, colliderA, transformA,
-                          entityB, colliderB, transformB);
+            CheckCollision(entityA, colliderA, transforms3D[i],
+                          entityB, colliderB, transforms3D[j]);
         }
     }
     

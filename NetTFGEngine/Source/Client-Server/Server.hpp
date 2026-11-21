@@ -1,5 +1,7 @@
 #pragma once
 
+#include <deque>
+#include <set>
 #include <GameNetworkingSockets/steam/steamnetworkingtypes.h>
 #include <GameNetworkingSockets/steam/steamnetworkingsockets.h>
 #include "netcode/netcode_common.hpp"
@@ -131,6 +133,15 @@ private:
     // modify peerInfo_, allPlayers_ and pendingReconnections_: every access from then on holds peersMutex_. Lock order is
     // peersMutex_ -> ServerNetcode's mutex (never the other way round).
     std::mutex peersMutex_;
+
+    // Input relay (peersMutex_): each player's last RELAY_REDUNDANCY inputs, sent to every peer once per tick; the
+    // frames of each player already received (to drop the repeats of the unreliable bundles).
+    std::map<int, std::deque<InputEntry>> relayRing_;
+    std::map<int, std::set<int>> seenInputFrames_;
+    bool relayDirty_ = false;
+    // Per-tick serialization buffers, reused.
+    std::vector<uint8_t> relayBuf_, deltaBuf_, eventBuf_;
+    std::vector<InputEntry> relayEntries_;
     std::map<HSteamNetConnection, PeerInfo> peerInfo_;
     std::vector<PeerInfo> allPlayers_;
     std::atomic<bool> running_;
@@ -334,31 +345,37 @@ private:
         return true;
     }
 
-    void HandleInputPacket(const PeerInfo& sender, const uint8_t* data, int len) {
-        const size_t EXPECTED_MIN_LEN = 1 + 4 + 4 + sizeof(InputBlob);
-        if (len < EXPECTED_MIN_LEN) {
-            Debug::Info("Server") << "[SERVER] Malformed input packet, len=" << len << "\n";
+    // Network thread, peersMutex_ held. A bundle repeats the sender's last inputs (unreliable + redundancy): only frames
+    // not seen before count. Each one is applied as before (a late one at the current frame) and queued for the relay
+    // the tick loop sends to everyone.
+    void HandleInputBundle(const PeerInfo& sender, const uint8_t* data, int len) {
+        static thread_local std::vector<InputEntry> entries;
+        if (!net_.ParseInputBundle(data, static_cast<size_t>(len), entries)) {
+            Debug::Info("Server") << "[SERVER] Malformed input bundle, len=" << len << "\n";
             return;
         }
+        std::sort(entries.begin(), entries.end(), [](const InputEntry& a, const InputEntry& b) { return a.frame < b.frame; });
 
-        InputEntry ie = net_.ParseInputEntryPacket(data, len);
+        std::set<int>& seen = seenInputFrames_[sender.playerId];
+        for (InputEntry ie : entries) {
+            if (!seen.insert(ie.frame).second) continue;   // a repeat
+            ie.playerId = sender.playerId;
 
-		ie.playerId = sender.playerId;
+            const int currentFrame = server_.GetCurrentFrame();
+            if (ie.frame < currentFrame)
+                ie.frame = currentFrame;
 
-        if (ie.frame < server_.GetCurrentFrame())
-        {
-            ie.frame = server_.GetCurrentFrame();
+            server_.OnClientInputReceived(ie);
+
+            std::deque<InputEntry>& ring = relayRing_[ie.playerId];
+            ring.push_back(ie);
+            while (ring.size() > static_cast<size_t>(RELAY_REDUNDANCY)) ring.pop_front();
+            relayDirty_ = true;
         }
-
-        server_.OnClientInputReceived(ie);
-
-        for (auto& [peer, info] : peerInfo_) {
-            if (!info.isConnected) {
-                continue;
-            }
-            if (info.playerId != ie.playerId) {
-                net_.SendInputUpdate(peer, ie.playerId, ie.frame, ie.input);
-            }
+        // Only a window of recent frames is needed to spot repeats.
+        if (!seen.empty()) {
+            const int newest = *seen.rbegin();
+            while (!seen.empty() && *seen.begin() < newest - 4 * INPUT_REDUNDANCY) seen.erase(seen.begin());
         }
     }
 
@@ -408,8 +425,8 @@ private:
         }
         PeerInfo& sender = peerIt->second;
 
-        if (type == PACKET_INPUT) {
-            HandleInputPacket(sender, data, len);
+        if (type == PACKET_INPUT_BUNDLE) {
+            HandleInputBundle(sender, data, len);
             return;
         }
 
@@ -923,20 +940,22 @@ private:
                     }
                 }
 
-                for (auto event : generatedEvents) {
+                // Every packet below is serialized once and the same bytes go to each peer.
+                for (const EventEntry& event : generatedEvents) {
+                    GNSSession::BuildEventUpdate(eventBuf_, event);
                     for (auto& [conn, info] : peerInfo_) {
                         if (!info.isConnected) {
                             continue;
                         }
                         if (pendingReconnections_.find(info.playerId) == pendingReconnections_.end()) {
-                            net_.SendEventUpdate(conn, event);
+                            net_.SendSerialized(conn, eventBuf_, k_nSteamNetworkingSend_Reliable);
                         }
                     }
                 }
 
                 std::vector<DeltaStateBlob> generatedDeltas;
                 server_.GetGameLogic()->GetGeneratedDeltas(generatedDeltas);
-
+                GNSSession::BuildDeltasUpdate(deltaBuf_, generatedDeltas, server_.GetCurrentFrame());
 
                 for (auto& [conn, info] : peerInfo_) {
                     if (!info.isConnected) {
@@ -947,7 +966,24 @@ private:
                         continue;
                     }
                     if (pendingReconnections_.find(info.playerId) == pendingReconnections_.end()) {
-                        net_.SendDeltasUpdate(conn, generatedDeltas, server_.GetCurrentFrame());
+                        net_.SendSerialized(conn, deltaBuf_, k_nSteamNetworkingSend_Reliable);
+                    }
+                }
+
+                // Every player's last inputs, unreliable: a lost relay is covered by the next ones (they repeat the
+                // last RELAY_REDUNDANCY inputs), and the deltas correct the state anyway. Each client skips its own.
+                if (relayDirty_) {
+                    relayEntries_.clear();
+                    for (const auto& [playerId, ring] : relayRing_)
+                        relayEntries_.insert(relayEntries_.end(), ring.begin(), ring.end());
+                    GNSSession::BuildInputRelay(relayBuf_, relayEntries_);
+                    for (auto& [conn, info] : peerInfo_) {
+                        if (!info.isConnected) {
+                            continue;
+                        }
+                        if (pendingReconnections_.find(info.playerId) == pendingReconnections_.end()) {
+                            net_.SendSerialized(conn, relayBuf_, k_nSteamNetworkingSend_UnreliableNoNagle);
+                        }
                     }
                 }
 

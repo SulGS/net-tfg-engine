@@ -1,4 +1,5 @@
 #include "RenderSystem.hpp"
+#include "OpenGL/ProgramBinaryCache.hpp"
 #include <cmath>
 
 // Dedicated video memory of the GPU running this GL context, in bytes; 0 if unknown. Defined at the end of the file
@@ -15,35 +16,113 @@ static long long ShadowBudgetBytes(int share)
     return vram > 0 ? vram / share : 256LL << 20;
 }
 
-// Shader compilation helpers (static)
-GLuint RenderSystem::CompileStage(GLenum type, const char* src)
+// Shader compilation helpers (static). CompileStage only records the stage: LinkProgram, which always consumes the
+// stages built for its call, first looks the whole program up in the binary cache (ProgramBinaryCache.hpp) and compiles
+// only on a miss. The returned "shader" is a token for that.
+namespace {
+struct PendingStage { GLenum type; std::string source; };
+std::vector<PendingStage>& PendingStages()
+{
+    static std::vector<PendingStage> stages;   // render thread only
+    return stages;
+}
+constexpr GLuint kStageToken = 0x80000000u;
+
+GLuint CompileStageNow(GLenum type, const std::string& src)
 {
     GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, nullptr);
+    const char* p = src.c_str();
+    glShaderSource(s, 1, &p, nullptr);
     glCompileShader(s);
+    return s;
+}
+
+void LogStageErrors(GLuint shader)
+{
     GLint ok = 0;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
     if (!ok) {
         char log[4096];
-        glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+        glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
         Debug::Error("RenderSystem::Shader") << log << "\n";
     }
-    return s;
+}
+}
+
+GLuint RenderSystem::CompileStage(GLenum type, const char* src)
+{
+    auto& pending = PendingStages();
+    pending.push_back({ type, src ? std::string(src) : std::string() });
+    return kStageToken | static_cast<GLuint>(pending.size() - 1);
+}
+
+namespace {
+struct UniformLocKey {
+    GLuint program;
+    const char* name;
+    bool operator==(const UniformLocKey& o) const { return program == o.program && name == o.name; }
+};
+struct UniformLocKeyHash {
+    size_t operator()(const UniformLocKey& k) const {
+        return std::hash<const void*>()(k.name) ^ (static_cast<size_t>(k.program) * 0x9E3779B97F4A7C15ull);
+    }
+};
+std::unordered_map<UniformLocKey, GLint, UniformLocKeyHash>& UniformLocCache()
+{
+    static std::unordered_map<UniformLocKey, GLint, UniformLocKeyHash> cache;   // render thread only
+    return cache;
+}
+}
+
+GLint RenderSystem::CachedUniformLocation(GLuint program, const char* name)
+{
+    auto& cache = UniformLocCache();
+    const UniformLocKey key{ program, name };
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    const GLint loc = glGetUniformLocation(program, name);
+    cache.emplace(key, loc);
+    return loc;
 }
 
 GLuint RenderSystem::LinkProgram(std::initializer_list<GLuint> stages)
 {
+    UniformLocCache().clear();   // the new program may get the id of a deleted one
+
+    // The stages recorded for this call (CompileStage tokens), then the pending list is emptied for the next one.
+    std::vector<PendingStage> mine;
+    {
+        auto& pending = PendingStages();
+        for (GLuint t : stages)
+            if ((t & kStageToken) && (t & ~kStageToken) < pending.size())
+                mine.push_back(std::move(pending[t & ~kStageToken]));
+        pending.clear();
+    }
+    std::vector<ProgramBinaryCache::Stage> keyStages;
+    for (const PendingStage& st : mine) keyStages.push_back({ st.type, &st.source });
+    const uint64_t cacheKey = ProgramBinaryCache::Key(keyStages);
+    if (GLuint cached = ProgramBinaryCache::TryLoad(cacheKey))
+        return cached;
+    ProgramBinaryCache::EnableParallelCompile();
+
+    // All stages queued before anything is queried: with parallel shader compile the driver works on them at once.
+    std::vector<GLuint> shaders;
+    for (const PendingStage& st : mine) shaders.push_back(CompileStageNow(st.type, st.source));
+
     GLuint prog = glCreateProgram();
-    for (GLuint s : stages) glAttachShader(prog, s);
+    for (GLuint s : shaders) glAttachShader(prog, s);
+    ProgramBinaryCache::MarkRetrievable(prog);
     glLinkProgram(prog);
     GLint ok = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &ok);
     if (!ok) {
+        for (GLuint s : shaders) LogStageErrors(s);
         char log[4096];
         glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
         Debug::Error("RenderSystem::Program") << log << "\n";
     }
-    for (GLuint s : stages) { glDetachShader(prog, s); glDeleteShader(s); }
+    for (GLuint s : shaders) { glDetachShader(prog, s); glDeleteShader(s); }
+    if (ok) ProgramBinaryCache::Store(prog, cacheKey);
     return prog;
 }
 
@@ -122,6 +201,12 @@ void RenderSystem::InitDirLightUBO()
     glBindBuffer(GL_UNIFORM_BUFFER, m_dirLightUBO);
     glBufferData(GL_UNIFORM_BUFFER, sizeof(GPUDirLight), nullptr, GL_DYNAMIC_DRAW);
     glBindBufferBase(GL_UNIFORM_BUFFER, 2, m_dirLightUBO);
+
+    // Per-frame lighting uniforms (FrameUniforms.hpp), filled by UploadFrameUniforms.
+    glGenBuffers(1, &m_frameUBO);
+    glBindBuffer(GL_UNIFORM_BUFFER, m_frameUBO);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof(FrameUniforms::Block), nullptr, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_UNIFORM_BUFFER, FrameUniforms::kBinding, m_frameUBO);
     glBindBuffer(GL_UNIFORM_BUFFER, 0);
 }
 

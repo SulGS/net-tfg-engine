@@ -587,7 +587,7 @@ public:
 
 
         AudioManager::SetMusicVolume(0.25f);
-        AudioManager::PlayMusic("BandaSonora.wav", true);
+        AudioManager::PlayMusic("BandaSonora.ogg", true);   // streamed (OGG Vorbis)
     }
 
     void Interpolate(const GameStateBlob& previousServerState,

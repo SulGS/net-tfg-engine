@@ -27,24 +27,6 @@ inline const glm::vec3 LASER_BOLT_LIGHT_COLOR(1.0f, 0.6f, 0.2f);
 // (Components.hpp), shared with InputServerSystem so the bolt starts where the orb was.
 inline constexpr float CHARGE_ORB_RADIUS = 4.2f;
 
-// Adds the bolt mesh to a bullet. One Material per bolt (own age/fade uniforms, see BulletRenderSystem), program
-// shared via ShaderLoader's cache. Colours are light ADDED to the scene, not a surface colour.
-inline MeshComponent* AddLaserBoltMesh(EntityManager& em, Entity bullet, int bulletId)
-{
-    auto mat = std::make_shared<Material>("glow_volume.vert", "laser_bolt.frag");
-    mat->setVec3("uColor", glm::vec3(1.0f, 0.55f, 0.08f));
-    mat->setVec3("uHotColor", glm::vec3(1.0f, 0.92f, 0.6f));
-    mat->setFloat("uGlowStrength", 1.8f);
-    mat->setFloat("uCoreStrength", 3.2f);
-    mat->setFloat("uSeed", bulletId * 2.7f); // desyncs the tail noise between bolts
-
-    MeshComponent* mc = em.AddComponent<MeshComponent>(bullet,
-        MeshComponent(new Mesh(GLOW_VOLUME_MESH, mat)));
-    mc->castShadows = false;
-    mc->additive = true;
-    return mc;
-}
-
 // Adds the bolt's point light (follows the Transform; BulletRenderSystem scales intensity by age/fade, so it starts at 0).
 // No shadows on purpose: shadow cube-map slots are few (8) and expensive, and PointLightComponent casts them by default.
 inline PointLightComponent* AddLaserBoltLight(EntityManager& em, Entity bullet)
@@ -58,23 +40,6 @@ inline PointLightComponent* AddLaserBoltLight(EntityManager& em, Entity bullet)
     return light;
 }
 
-// Same for the charge-up orb of a ship (seed = its player id).
-inline MeshComponent* AddChargeOrbMesh(EntityManager& em, Entity orb, int playerId)
-{
-    auto mat = std::make_shared<Material>("glow_volume.vert", "laser_charge.frag");
-    mat->setVec3("uColor", glm::vec3(1.0f, 0.55f, 0.08f));
-    mat->setVec3("uHotColor", glm::vec3(1.0f, 0.92f, 0.6f));
-    mat->setFloat("uGlowStrength", 1.8f);
-    mat->setFloat("uCoreStrength", 3.2f);
-    mat->setFloat("uSeed", playerId * 3.1f);
-
-    MeshComponent* mc = em.AddComponent<MeshComponent>(orb,
-        MeshComponent(new Mesh(GLOW_VOLUME_MESH, mat)));
-    mc->castShadows = false;
-    mc->additive = true;
-    return mc;
-}
-
 // ---- Laser shield (laser_shield.frag) ---- Same glow canvas, scaled to a sphere around the ship: the shell sits at 0.82 of
 // it, ~4.3 units, just clear of the hull (collider half-extents 1.8 x 2.5) and of the charge orb at the muzzle. Cyan/blue,
 // so it never reads as the red walls or the orange bolts.
@@ -86,20 +51,114 @@ inline const glm::vec3 SHIELD_HOT_COLOR(0.65f, 0.92f, 1.0f);
 inline constexpr float SHIELD_LIGHT_INTENSITY = 60.0f;
 inline constexpr float SHIELD_LIGHT_RADIUS = 22.0f;
 
-inline MeshComponent* AddShieldMesh(EntityManager& em, Entity shield, int playerId)
-{
-    auto mat = std::make_shared<Material>("glow_volume.vert", "laser_shield.frag");
-    mat->setVec3("uColor", SHIELD_COLOR);
-    mat->setVec3("uHotColor", SHIELD_HOT_COLOR);
-    mat->setFloat("uGlowStrength", 1.4f);
-    mat->setFloat("uCoreStrength", 2.4f);
-    mat->setFloat("uSeed", playerId * 4.3f);
+// ---- Glow mesh pool ---- Bolts, charge orbs and shields come and go all match long. Building one meant a Material
+// (two ShaderLoader cache lookups, glGetUniformLocation) and a Mesh (AssetManager lookup) on the render thread at the
+// very frame of the shot; now the finished Mesh goes back to this pool when its entity is destroyed and the next shot
+// reuses it, only changing its seed. Filled during the load (PrewarmGlowMeshPool) and destroyed with the world, so
+// nothing outlives the scene. Per-frame uniforms (age, fade, progress, power...) are pushed every frame by
+// BulletRenderSystem / ChargingBulletRenderSystem / ShieldRenderSystem before RenderSystem draws, so a reused Material
+// never shows its previous owner's values.
+enum class GlowKind : int { Bolt = 0, Orb, Shield, Count };
 
-    MeshComponent* mc = em.AddComponent<MeshComponent>(shield,
-        MeshComponent(new Mesh(GLOW_VOLUME_MESH, mat)));
+class GlowMeshPool : public IComponent {
+public:
+    std::vector<std::unique_ptr<Mesh>> idle[static_cast<int>(GlowKind::Count)];
+};
+
+inline GlowMeshPool* FindGlowMeshPool(EntityManager& em)
+{
+    auto q = em.CreateQuery<GlowMeshPool>();
+    for (auto [e, pool] : q) return pool;
+    return nullptr;
+}
+
+// A fresh Mesh of that kind with its constant uniforms. Colours are light ADDED to the scene, not a surface colour.
+inline Mesh* MakeGlowMesh(GlowKind kind)
+{
+    std::shared_ptr<Material> mat;
+    switch (kind) {
+    case GlowKind::Bolt:
+        mat = std::make_shared<Material>("glow_volume.vert", "laser_bolt.frag");
+        mat->setVec3("uColor", glm::vec3(1.0f, 0.55f, 0.08f));
+        mat->setVec3("uHotColor", glm::vec3(1.0f, 0.92f, 0.6f));
+        mat->setFloat("uGlowStrength", 1.8f);
+        mat->setFloat("uCoreStrength", 3.2f);
+        break;
+    case GlowKind::Orb:
+        mat = std::make_shared<Material>("glow_volume.vert", "laser_charge.frag");
+        mat->setVec3("uColor", glm::vec3(1.0f, 0.55f, 0.08f));
+        mat->setVec3("uHotColor", glm::vec3(1.0f, 0.92f, 0.6f));
+        mat->setFloat("uGlowStrength", 1.8f);
+        mat->setFloat("uCoreStrength", 3.2f);
+        break;
+    default:
+        mat = std::make_shared<Material>("glow_volume.vert", "laser_shield.frag");
+        mat->setVec3("uColor", SHIELD_COLOR);
+        mat->setVec3("uHotColor", SHIELD_HOT_COLOR);
+        mat->setFloat("uGlowStrength", 1.4f);
+        mat->setFloat("uCoreStrength", 2.4f);
+        break;
+    }
+    return new Mesh(GLOW_VOLUME_MESH, mat);
+}
+
+// Creates the pool entity and fills it: enough for every bullet slot and one orb and shield per player.
+inline void PrewarmGlowMeshPool(EntityManager& em, int bolts, int orbs, int shields)
+{
+    GlowMeshPool* pool = FindGlowMeshPool(em);
+    if (!pool) pool = em.AddComponent<GlowMeshPool>(em.CreateEntity(), GlowMeshPool{});
+    const int counts[] = { bolts, orbs, shields };
+    for (int k = 0; k < static_cast<int>(GlowKind::Count); ++k)
+        while (static_cast<int>(pool->idle[k].size()) < counts[k])
+            pool->idle[k].emplace_back(MakeGlowMesh(static_cast<GlowKind>(k)));
+}
+
+// Adds a glow MeshComponent to `entity`, from the pool when it has one. `seed` desyncs the noise between instances.
+inline MeshComponent* AddGlowMesh(EntityManager& em, Entity entity, GlowKind kind, float seed)
+{
+    Mesh* mesh = nullptr;
+    if (GlowMeshPool* pool = FindGlowMeshPool(em)) {
+        auto& idle = pool->idle[static_cast<int>(kind)];
+        if (!idle.empty()) {
+            mesh = idle.back().release();
+            idle.pop_back();
+        }
+    }
+    if (!mesh) mesh = MakeGlowMesh(kind);
+    if (Material* mat = mesh->getMaterial()) mat->setFloat("uSeed", seed);
+
+    MeshComponent* mc = em.AddComponent<MeshComponent>(entity, MeshComponent(mesh));
     mc->castShadows = false;
     mc->additive = true;
     return mc;
+}
+
+// Takes the glow Mesh back from an entity about to be destroyed (call right before DestroyEntity). The MeshComponent
+// is left with no mesh, which every pass skips, for the frame until the destroy is flushed.
+inline void RecycleGlowMesh(EntityManager& em, Entity entity, GlowKind kind)
+{
+    MeshComponent* mc = em.GetComponent<MeshComponent>(entity);
+    if (!mc || !mc->mesh) return;
+    GlowMeshPool* pool = FindGlowMeshPool(em);
+    if (!pool) return;   // no pool: the mesh just goes with the entity
+    pool->idle[static_cast<int>(kind)].push_back(std::move(mc->mesh));
+}
+
+// Adds the bolt mesh to a bullet (own age/fade uniforms, see BulletRenderSystem).
+inline MeshComponent* AddLaserBoltMesh(EntityManager& em, Entity bullet, int bulletId)
+{
+    return AddGlowMesh(em, bullet, GlowKind::Bolt, bulletId * 2.7f);
+}
+
+// Same for the charge-up orb of a ship (seed = its player id).
+inline MeshComponent* AddChargeOrbMesh(EntityManager& em, Entity orb, int playerId)
+{
+    return AddGlowMesh(em, orb, GlowKind::Orb, playerId * 3.1f);
+}
+
+inline MeshComponent* AddShieldMesh(EntityManager& em, Entity shield, int playerId)
+{
+    return AddGlowMesh(em, shield, GlowKind::Shield, playerId * 4.3f);
 }
 
 inline PointLightComponent* AddShieldLight(EntityManager& em, Entity shield)

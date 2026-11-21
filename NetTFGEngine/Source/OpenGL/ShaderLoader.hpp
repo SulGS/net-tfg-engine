@@ -31,10 +31,13 @@ public:
     // Same program with `preamble` injected after the fragment shader's #version line (the preamble #defines `define`).
     // Cached separately from the plain program. Returns 0 WITHOUT logging an error when the fragment source never
     // mentions `define`: that shader simply doesn't implement the variant. See GBufferVariant.hpp.
+    // `preamble` goes after the #version line of the fragment shader, or of the VERTEX shader with vertexStage set;
+    // that stage must mention `define`, or there is no such variant (returns 0, not an error).
     static GLuint createVariantProgram(const std::string& vertexAssetKey,
         const std::string& fragmentAssetKey,
         const std::string& define,
-        const std::string& preamble);
+        const std::string& preamble,
+        bool vertexStage = false);
 
     static void destroyVariantProgram(const std::string& vertexAssetKey,
         const std::string& fragmentAssetKey,
@@ -85,7 +88,8 @@ private:
     static GLuint acquireProgram(const std::string& vertexAssetKey,
         const std::string& fragmentAssetKey,
         const std::string& define,
-        const std::string& preamble);
+        const std::string& preamble,
+        bool vertexStage);
 
     static void releaseProgram(const CacheKey& key);
 

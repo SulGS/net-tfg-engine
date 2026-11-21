@@ -229,7 +229,8 @@ public:
     }
 
     void Render(const GameStateBlob& state, OpenGLWindow* window) override {
-        // Must hold the EntityManager mutex: the independent audio thread takes it too, and without this lock DestroyingSystem can race it and corrupt memory.
+        // Held for the whole frame: any other thread that reaches this world takes it too. (Not the audio thread any more:
+        // it gets the frame's sounds through AudioManager::PublishFrame at the end.)
         EntityManager& em = world.GetEntityManager();
         em.acquireMutex();
 
@@ -285,8 +286,7 @@ public:
 
         // The callback reads/writes BOTH worlds, so it runs under both mutexes, always taken in this order (renderer, then
         // logic; nothing takes them the other way round). Unlocked it raced the game tick and the network thread's
-        // rollbacks, which create/destroy logic entities (activeEntities resized and component maps rehashed mid-query),
-        // and the audio thread on the renderer world.
+        // rollbacks, which create/destroy logic entities (activeEntities resized and component maps rehashed mid-query).
         if (renderDataTransferToLogicCallback) {
             IECSGameLogic* logic = dynamic_cast<IECSGameLogic*>(GetGameLogic());
             if (logic) {
@@ -294,6 +294,9 @@ public:
                 renderDataTransferToLogicCallback(logic, this);
             }
         }
+
+        // This frame's sounds and listener to the audio thread, which no longer locks this world (OpenAL/AudioManager.hpp).
+        AudioManager::PublishFrame(em);
 
         em.releaseMutex();
 

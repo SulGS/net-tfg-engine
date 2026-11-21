@@ -33,8 +33,7 @@ namespace LightGrid
     inline constexpr const char* Source = R"GLSL(
 // ---- Forward+ light grid (engine/light_grid.glsl, see LightGrid.hpp) ----
 layout(std430, binding = 4) readonly buffer LightGridBuffer { uint lightGrid[]; };
-uniform int uLightGridEnabled;   // 0: visit every light (probe captures, Forward+ off)
-uniform int uLightGridTilesX;    // tiles per row
+#include "engine/frame.glsl"   // uLightGridEnabled (0: visit every light), uLightGridTilesX (tiles per row)
 
 // Number of lights to visit for this fragment; `base` is then passed to LightGridLight.
 int LightGridBegin(int lightCount, out int base)

@@ -4,54 +4,56 @@
 #include "NIS_SDK/NIS_Config.h"
 #include "NIS_SDK/NIS_GLSL.inl"
 
-// CompileShadowShader — point light cubemap
+// CompileShadowShader — point light cubemap array. No geometry shader: amplifying every triangle x6 through a GS is
+// slow on most GPUs (integrated ones above all), and most casters only fall in 1-2 faces. ShadowPass culls per face
+// on the CPU and draws one INSTANCE per (caster, visible face): iParams0.x = face, .y = cube array layer. With
+// vertex-stage gl_Layer the instance picks its layer itself; without it, ShadowPass attaches one layer at a time.
 void RenderSystem::CompileShadowShader()
 {
-    const char* vert = R"GLSL(
-        #version 430 core
-        layout(location = 0) in vec3 aPos;
-        uniform mat4 uModel;
-        void main() { gl_Position = uModel * vec4(aPos, 1.0); }
-    )GLSL";
+    const bool arbLayer = glewIsSupported("GL_ARB_shader_viewport_layer_array") == GL_TRUE;
+    const bool amdLayer = !arbLayer && glewIsSupported("GL_AMD_vertex_shader_layer") == GL_TRUE;
+    m_shadowLayerFromVS = arbLayer || amdLayer;
 
-    const char* geom = R"GLSL(
-        #version 430 core
-        layout(triangles) in;
-        layout(triangle_strip, max_vertices = 18) out;
+    std::string vert = "#version 430 core\n";
+    if (arbLayer) vert += "#extension GL_ARB_shader_viewport_layer_array : require\n#define WRITE_LAYER 1\n";
+    if (amdLayer) vert += "#extension GL_AMD_vertex_shader_layer : require\n#define WRITE_LAYER 1\n";
+    vert += R"GLSL(
+        layout(location = 0)  in vec3 aPos;
+        layout(location = 8)  in mat4 iModel;     // InstancedVariant.hpp
+        layout(location = 12) in vec4 iParams0;   // x = face 0..5, y = cube array layer
 
         uniform mat4 uLightSpaceMatrices[6];
-        uniform int  uCubeArrayLayer;
 
-        out vec4 gFragPos;
+        out vec3 vWorldPos;
 
         void main() {
-            for (int face = 0; face < 6; face++) {
-                gl_Layer = uCubeArrayLayer + face;
-                for (int v = 0; v < 3; v++) {
-                    gFragPos    = gl_in[v].gl_Position;
-                    gl_Position = uLightSpaceMatrices[face] * gFragPos;
-                    EmitVertex();
-                }
-                EndPrimitive();
-            }
+            vec4 world  = iModel * vec4(aPos, 1.0);
+            vWorldPos   = world.xyz;
+            gl_Position = uLightSpaceMatrices[int(iParams0.x + 0.5)] * world;
+        #ifdef WRITE_LAYER
+            gl_Layer    = int(iParams0.y + 0.5);
+        #endif
         }
     )GLSL";
 
     const char* frag = R"GLSL(
         #version 430 core
-        in  vec4  gFragPos;
+        in vec3 vWorldPos;
         uniform vec3  uLightPos;
         uniform float uFarPlane;
         void main() {
-            gl_FragDepth = length(gFragPos.xyz - uLightPos) / uFarPlane;
+            gl_FragDepth = length(vWorldPos - uLightPos) / uFarPlane;
         }
     )GLSL";
 
     m_shadowShader = LinkProgram({
-        CompileStage(GL_VERTEX_SHADER,   vert),
-        CompileStage(GL_GEOMETRY_SHADER, geom),
+        CompileStage(GL_VERTEX_SHADER,   vert.c_str()),
         CompileStage(GL_FRAGMENT_SHADER, frag)
         });
+    Debug::Info("RenderSystem") << "Point shadows: " << (m_shadowLayerFromVS
+        ? (arbLayer ? "layer from the vertex shader (ARB_shader_viewport_layer_array)"
+                    : "layer from the vertex shader (AMD_vertex_shader_layer)")
+        : "one face at a time (no vertex-stage gl_Layer)") << "\n";
 }
 
 // Simple depth-only pass for the directional light; no geometry shader needed since a single view-projection matrix transforms all geometry.
@@ -76,6 +78,22 @@ void RenderSystem::CompileDirShadowShader()
 
     m_dirShadowShader = LinkProgram({
         CompileStage(GL_VERTEX_SHADER,   vert),
+        CompileStage(GL_FRAGMENT_SHADER, frag)
+        });
+
+    // Instanced batches of identical casters (pillars, tiles): the model comes per instance (InstancedVariant.hpp).
+    const char* vertInstanced = R"GLSL(
+        #version 430 core
+        layout(location = 0) in vec3 aPos;
+        layout(location = 8) in mat4 iModel;
+        uniform mat4 uLightSpaceMatrix;
+        void main()
+        {
+            gl_Position = uLightSpaceMatrix * iModel * vec4(aPos, 1.0);
+        }
+    )GLSL";
+    m_dirShadowShaderInstanced = LinkProgram({
+        CompileStage(GL_VERTEX_SHADER,   vertInstanced),
         CompileStage(GL_FRAGMENT_SHADER, frag)
         });
 }
@@ -900,6 +918,47 @@ void RenderSystem::CompileGBufferShader()
         CompileStage(GL_VERTEX_SHADER,   vert),
         CompileStage(GL_FRAGMENT_SHADER, frag)
         });
+    Material::ApplyEngineSamplerUnits(m_gbufferShader);   // uAlbedoTex/uNormalTex/uMRTex = units 0/1/2, set once
+
+    // Instanced batches of meshes that did not move since last frame (no object motion: vPrevClip = vCurrClip). The
+    // normal matrix is built per vertex here instead of per mesh on the CPU.
+    const char* vertInstanced = R"GLSL(
+        #version 430 core
+        layout(location = 0) in vec3 aPos;
+        layout(location = 1) in vec3 aNormal;
+        layout(location = 2) in vec2 aUV;
+        layout(location = 3) in vec4 aTangent;
+        layout(location = 8) in mat4 iModel;
+
+        uniform mat4 uViewProjection;
+        uniform mat4 uView;
+
+        out vec2 vUV;
+        out mat3 vViewTBN;
+        out vec4 vCurrClip;
+        out vec4 vPrevClip;
+
+        void main()
+        {
+            mat3 viewNormalMatrix = transpose(inverse(mat3(uView * iModel)));
+
+            vec3 vN = normalize(viewNormalMatrix * aNormal);
+            vec3 vT = normalize(viewNormalMatrix * aTangent.xyz);
+            vT      = normalize(vT - dot(vT, vN) * vN);
+            vec3 vB = cross(vN, vT) * aTangent.w;
+            vViewTBN = mat3(vT, vB, vN);
+
+            vUV         = aUV;
+            gl_Position = uViewProjection * (iModel * vec4(aPos, 1.0));
+            vCurrClip   = gl_Position;
+            vPrevClip   = gl_Position;
+        }
+    )GLSL";
+    m_gbufferShaderInstanced = LinkProgram({
+        CompileStage(GL_VERTEX_SHADER,   vertInstanced),
+        CompileStage(GL_FRAGMENT_SHADER, frag)
+        });
+    Material::ApplyEngineSamplerUnits(m_gbufferShaderInstanced);
 }
 
 // AMD FidelityFX FSR 1, from the SDK headers in FSR_SDK (embedded by Scripts/embed_fsr_sdk.py). Both passes use the

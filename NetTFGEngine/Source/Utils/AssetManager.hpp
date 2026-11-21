@@ -83,6 +83,8 @@ struct MeshBuffer {
     // never culled.
     glm::vec3 boundsCenter{ 0.0f };
     float     boundsRadius = -1.0f;
+    // The VAO has the per-instance attributes (InstancedVariant.hpp), so instanced draws can use it.
+    bool      instanceAttribs = false;
 };
 
 

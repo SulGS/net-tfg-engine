@@ -1,4 +1,4 @@
-#ifndef COLLISION_SYSTEM_HPP
+﻿#ifndef COLLISION_SYSTEM_HPP
 #define COLLISION_SYSTEM_HPP
 
 #include "ecs/ecs.hpp"
@@ -33,6 +33,15 @@ public:
                    Entity& hitEntity, glm::vec3& hitPoint);
 
 private:
+    // Per-tick scratch (see Update), kept to reuse capacity.
+    struct Proxy2D { glm::vec2 mn, mx; uint32_t index; };
+    std::vector<std::pair<Entity, ICollider*>> colliders2D;
+    std::vector<std::pair<Entity, ICollider*>> colliders3D;
+    std::vector<Transform*> transforms2D;
+    std::vector<Transform*> transforms3D;
+    std::vector<Proxy2D> proxies2D;
+    std::vector<std::pair<uint32_t, uint32_t>> candidatePairs;
+
     std::set<std::pair<Entity, Entity>> previousCollisions;
     std::set<std::pair<Entity, Entity>> previousTriggers;
 

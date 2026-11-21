@@ -308,10 +308,99 @@ public:
         return entry;
     }
 
+    // ---- Unreliable input bundles (see PACKET_INPUT_BUNDLE / PACKET_INPUT_RELAY in netcode_common.hpp) ----
+    // Bundle: type, count (u8), count x { frame (u32 BE), input }. The sender's player comes from its connection.
+    void SendInputBundle(HSteamNetConnection conn, const std::vector<InputEntry>& entries) {
+        if (!sockets || conn == k_HSteamNetConnection_Invalid || entries.empty()) return;
+        const size_t count = std::min<size_t>(entries.size(), 255);
+        uint8_t buf[2 + 255 * (4 + sizeof(InputBlob))];
+        size_t offset = 0;
+        buf[offset++] = PACKET_INPUT_BUNDLE;
+        buf[offset++] = static_cast<uint8_t>(count);
+        for (size_t i = entries.size() - count; i < entries.size(); ++i) {
+            const uint32_t f = hostToBigEndian32(static_cast<uint32_t>(entries[i].frame));
+            std::memcpy(buf + offset, &f, 4);
+            offset += 4;
+            std::memcpy(buf + offset, entries[i].input.data, sizeof(InputBlob));
+            offset += sizeof(InputBlob);
+        }
+        sockets->SendMessageToConnection(conn, buf, static_cast<uint32>(offset), k_nSteamNetworkingSend_UnreliableNoNagle, nullptr);
+    }
+
+    // False on a malformed packet (out is then empty). playerId is left -1: the caller knows who sent it.
+    bool ParseInputBundle(const uint8_t* buf, size_t len, std::vector<InputEntry>& out) {
+        out.clear();
+        if (len < 2 || buf[0] != PACKET_INPUT_BUNDLE) return false;
+        const size_t count = buf[1];
+        if (len < 2 + count * (4 + sizeof(InputBlob))) return false;
+        size_t offset = 2;
+        for (size_t i = 0; i < count; ++i) {
+            InputEntry e{};
+            uint32_t f = 0;
+            std::memcpy(&f, buf + offset, 4);
+            offset += 4;
+            e.frame = static_cast<int>(bigEndianToHost32(f));
+            std::memcpy(e.input.data, buf + offset, sizeof(InputBlob));
+            offset += sizeof(InputBlob);
+            e.playerId = -1;
+            out.push_back(e);
+        }
+        return true;
+    }
+
+    // Relay: type, count (u16 BE), count x { playerId (u8), frame (u32 BE), input }. Built once per tick into `buf`.
+    static void BuildInputRelay(std::vector<uint8_t>& buf, const std::vector<InputEntry>& entries) {
+        buf.clear();
+        const size_t count = std::min<size_t>(entries.size(), 65535);
+        buf.reserve(3 + count * (1 + 4 + sizeof(InputBlob)));
+        buf.push_back(PACKET_INPUT_RELAY);
+        buf.push_back(static_cast<uint8_t>(count >> 8));
+        buf.push_back(static_cast<uint8_t>(count & 0xFF));
+        for (size_t i = 0; i < count; ++i) {
+            buf.push_back(static_cast<uint8_t>(entries[i].playerId));
+            const uint32_t f = hostToBigEndian32(static_cast<uint32_t>(entries[i].frame));
+            const uint8_t* fb = reinterpret_cast<const uint8_t*>(&f);
+            buf.insert(buf.end(), fb, fb + 4);
+            buf.insert(buf.end(), entries[i].input.data, entries[i].input.data + sizeof(InputBlob));
+        }
+    }
+
+    bool ParseInputRelay(const uint8_t* buf, size_t len, std::vector<InputEntry>& out) {
+        out.clear();
+        if (len < 3 || buf[0] != PACKET_INPUT_RELAY) return false;
+        const size_t count = (static_cast<size_t>(buf[1]) << 8) | buf[2];
+        const size_t entrySize = 1 + 4 + sizeof(InputBlob);
+        if (len < 3 + count * entrySize) return false;
+        size_t offset = 3;
+        for (size_t i = 0; i < count; ++i) {
+            InputEntry e{};
+            e.playerId = buf[offset++];
+            uint32_t f = 0;
+            std::memcpy(&f, buf + offset, 4);
+            offset += 4;
+            e.frame = static_cast<int>(bigEndianToHost32(f));
+            std::memcpy(e.input.data, buf + offset, sizeof(InputBlob));
+            offset += sizeof(InputBlob);
+            out.push_back(e);
+        }
+        return true;
+    }
+
+    // A packet serialized once (relay, deltas, events) to one peer. GNS copies the bytes.
+    void SendSerialized(HSteamNetConnection conn, const std::vector<uint8_t>& buf, int sendFlags) {
+        if (!sockets || conn == k_HSteamNetConnection_Invalid || buf.empty()) return;
+        sockets->SendMessageToConnection(conn, buf.data(), static_cast<uint32>(buf.size()), sendFlags, nullptr);
+    }
+
 	void SendEventUpdate(HSteamNetConnection conn, const EventEntry& event) {
-		if (!sockets || conn == k_HSteamNetConnection_Invalid) return;
+		std::vector<uint8_t> buf;
+		BuildEventUpdate(buf, event);
+		SendSerialized(conn, buf, k_nSteamNetworkingSend_Reliable);
+	}
+
+	static void BuildEventUpdate(std::vector<uint8_t>& buf, const EventEntry& event) {
 		size_t bufSize = 1 + 4 + 4 + 4 + event.event.len;
-		std::vector<uint8_t> buf(bufSize);
+		buf.assign(bufSize, 0);
 		size_t offset = 0;
 		buf[offset++] = PACKET_EVENT_UPDATE;
 		uint32_t f = hostToBigEndian32(event.frame);
@@ -327,7 +416,6 @@ public:
 		offset += 4;
 		std::memcpy(&buf[offset], event.event.data, event.event.len);
 		offset += event.event.len;
-		sockets->SendMessageToConnection(conn, buf.data(), static_cast<uint32>(buf.size()), k_nSteamNetworkingSend_Reliable, nullptr);
 	}
 
 	EventEntry ParseEventEntryPacket(const uint8_t* buf, size_t len) {
@@ -428,8 +516,12 @@ public:
 
     // type(1) + frame(4) + num of deltas(4) + N * delta
     void SendDeltasUpdate(HSteamNetConnection conn, const std::vector<DeltaStateBlob>& deltas, const int frame) {
-        if (!sockets || conn == k_HSteamNetConnection_Invalid) return;
+        std::vector<uint8_t> buf;
+        BuildDeltasUpdate(buf, deltas, frame);
+        SendSerialized(conn, buf, k_nSteamNetworkingSend_Reliable);
+    }
 
+    static void BuildDeltasUpdate(std::vector<uint8_t>& buf, const std::vector<DeltaStateBlob>& deltas, const int frame) {
         size_t bufSize = 1 + 4 + 4;
 
         for (const DeltaStateBlob& delta : deltas) {
@@ -438,7 +530,7 @@ public:
             bufSize += delta.len; // delta payload
         }
 
-        std::vector<uint8_t> buf(bufSize);
+        buf.assign(bufSize, 0);
 
         size_t offset = 0;
 
@@ -465,8 +557,6 @@ public:
             std::memcpy(&buf[offset], delta.data, delta.len);
             offset += delta.len;
         }
-
-        sockets->SendMessageToConnection(conn, buf.data(), static_cast<uint32>(buf.size()), k_nSteamNetworkingSend_Reliable, nullptr);
     }
 
     void ParseDeltasUpdate(const uint8_t* buf, size_t len, std::vector<DeltaStateBlob>& deltas, int& frame)

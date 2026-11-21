@@ -140,6 +140,7 @@ public:
             });
 
         prediction_->UpdateCurrentFrame(1);
+        sentInputs_.clear();
         delaySyncTick_ = 0;
         readySent_ = false;
 
@@ -154,7 +155,11 @@ public:
 
         InputBlob localInput = prediction_->GetGameLogic()->GenerateLocalInput();
         int frameToSubmit = prediction_->SubmitLocalInput(localInput);
-        net_.SendInput(serverConnection_, assignedPlayerId_, frameToSubmit, localInput);
+        // Unreliable, with the previous INPUT_REDUNDANCY - 1 inputs repeated: a lost packet is covered by the next one
+        // instead of stalling everything behind it until a retransmission (see PACKET_INPUT_BUNDLE).
+        sentInputs_.push_back(InputEntry{ frameToSubmit, localInput, assignedPlayerId_ });
+        while (sentInputs_.size() > static_cast<size_t>(INPUT_REDUNDANCY)) sentInputs_.erase(sentInputs_.begin());
+        net_.SendInputBundle(serverConnection_, sentInputs_);
 
         // Predict to current frame (mutex-protected)
         prediction_->Tick();
@@ -265,6 +270,7 @@ private:
     std::string clientId_;
     std::string playerKey_;
     int assignedPlayerId_;
+    std::vector<InputEntry> sentInputs_;   // the last INPUT_REDUNDANCY local inputs, repeated in every bundle
     bool isReconnection_;
     HSteamNetConnection serverConnection_;
 
@@ -684,15 +690,17 @@ private:
             prediction.OnServerDeltasUpdate(deltas, frame);
             cWin.setServerState(prediction.GetLatestServerState());
         }
-        else if (type == PACKET_INPUT_UPDATE) {
-            const size_t EXPECTED_MIN_LEN = 1 + 4 + 4 + sizeof(InputBlob);
-
-            if (len < EXPECTED_MIN_LEN) {
-                Debug::Info("OnlineClient") << "[CLIENT] Malformed input packet, len=" << len << "\n";
+        else if (type == PACKET_INPUT_RELAY) {
+            // Every player's last inputs (repeats included: storing one again changes nothing). Not our own: the local
+            // prediction already has those, at the frames it used them.
+            static thread_local std::vector<InputEntry> relayed;
+            if (!net_.ParseInputRelay(data, static_cast<size_t>(len), relayed)) {
+                Debug::Info("OnlineClient") << "[CLIENT] Malformed input relay, len=" << len << "\n";
             }
             else {
-                InputEntry ie = net_.ParseInputEntryPacket(data, len);
-                prediction.OnServerInputUpdate(ie);
+                for (const InputEntry& ie : relayed)
+                    if (ie.playerId != assignedPlayerId_)
+                        prediction.OnServerInputUpdate(ie);
             }
         }
         else if (type == PACKET_EVENT_UPDATE) {

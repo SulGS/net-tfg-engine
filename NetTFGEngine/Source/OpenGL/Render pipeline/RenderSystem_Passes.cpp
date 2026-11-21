@@ -1,4 +1,4 @@
-#include "RenderSystem.hpp"
+﻿#include "RenderSystem.hpp"
 #include <glm/gtc/matrix_transform.hpp>
 #include <cmath>
 #include <cstdint>
@@ -61,6 +61,114 @@ void GatherOpaqueNearestFirst(EntityManager::Query<MeshComponent, Transform>& me
 }
 } // namespace
 
+void RenderSystem::BeginInstanceFrame()
+{
+    m_instanceOffset = 0;
+    if (!m_instanceVBO) return;
+    // Orphan: last frame's batches may still be reading the old store.
+    glBindBuffer(GL_ARRAY_BUFFER, m_instanceVBO);
+    glBufferData(GL_ARRAY_BUFFER, m_instanceCapacity, nullptr, GL_STREAM_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+GLintptr RenderSystem::UploadInstances(const InstancedVariant::Instance* data, size_t count)
+{
+    const GLsizeiptr bytes = static_cast<GLsizeiptr>(count * sizeof(InstancedVariant::Instance));
+    if (!m_instanceVBO) glGenBuffers(1, &m_instanceVBO);
+    glBindBuffer(GL_ARRAY_BUFFER, m_instanceVBO);
+    if (m_instanceOffset + bytes > m_instanceCapacity) {
+        // Full: a fresh, bigger store (draws already issued keep reading the old one), so the next frames fit.
+        m_instanceCapacity = std::max<GLsizeiptr>(std::max<GLsizeiptr>(m_instanceCapacity * 2, bytes * 2), 64 * 1024);
+        glBufferData(GL_ARRAY_BUFFER, m_instanceCapacity, nullptr, GL_STREAM_DRAW);
+        m_instanceOffset = 0;
+    }
+    glBufferSubData(GL_ARRAY_BUFFER, m_instanceOffset, bytes, data);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    const GLintptr at = m_instanceOffset;
+    m_instanceOffset += bytes;
+    return at;
+}
+
+namespace {
+struct BatchKeyHash {
+    size_t operator()(const std::pair<GLuint, const Material*>& k) const {
+        return std::hash<const void*>()(k.second) ^ (static_cast<size_t>(k.first) * 0x9E3779B97F4A7C15ull);
+    }
+};
+}
+
+void RenderSystem::DrawItemsBatched(const std::vector<DrawItem>& items, const glm::mat4& view,
+    const glm::mat4& projection, const glm::vec3& cameraPos, bool additive)
+{
+    // Group by (MeshBuffer VAO, Material), groups in order of their first item. Render thread only: the containers
+    // are static to keep their capacity.
+    static std::unordered_map<std::pair<GLuint, const Material*>, int, BatchKeyHash> groupOf;
+    static std::vector<std::vector<int>> members;
+    static std::vector<InstancedVariant::Instance> instances;
+    groupOf.clear();
+    int groupCount = 0;
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+        const Mesh* mesh = items[i].meshC->mesh.get();
+        const GLuint vao = mesh->bufferVAO();
+        int g;
+        auto key = std::make_pair(vao, static_cast<const Material*>(mesh->getMaterial()));
+        auto it = vao ? groupOf.find(key) : groupOf.end();
+        if (it != groupOf.end()) {
+            g = it->second;
+        } else {
+            g = groupCount++;
+            if (vao) groupOf.emplace(key, g);
+            if (static_cast<int>(members.size()) < groupCount) members.emplace_back();
+            members[g].clear();
+        }
+        members[g].push_back(i);
+    }
+
+    for (int g = 0; g < groupCount; ++g) {
+        const std::vector<int>& m = members[g];
+        const Mesh* lead = items[m[0]].meshC->mesh.get();
+        // A material whose shader failed to compile binds nothing: drawing anyway would run the PREVIOUS program with
+        // this mesh and garbage uniforms (colourful blobs on drivers that reject the shader). Skip it.
+        Material* mat = lead->getMaterial();
+        if (!mat || !mat->getProgram()) continue;
+
+        // Optional: an additive shader that never looks at the camera is fine too.
+        if (additive) mat->setVec3IfPresent("uCameraPos", cameraPos);
+        // Raymarched volumes need the camera in each mesh's local space: one by one.
+        const bool perMeshCamera = additive && mat->hasUniform("uCameraPosLocal");
+
+        if (m.size() >= 2 && !perMeshCamera && mat->hasInstancedProgram() && lead->canDrawInstanced()) {
+            instances.clear();
+            for (int idx : m) {
+                const DrawItem& d = items[idx];
+                instances.push_back({ d.model, d.meshC->instanceParams[0], d.meshC->instanceParams[1] });
+            }
+            const GLintptr offset = UploadInstances(instances.data(), instances.size());
+            mat->bindInstanced(view, projection);
+            if (additive) lead->drawGeometryInstanced(m_instanceVBO, offset, static_cast<GLsizei>(m.size()));
+            else          lead->drawInstanced(m_instanceVBO, offset, static_cast<GLsizei>(m.size()));
+            continue;
+        }
+
+        for (int idx : m) {
+            const DrawItem& d = items[idx];
+            if (perMeshCamera) {
+                // Inverted here in double rather than per vertex in the shader. A (near-)singular model (zero scale)
+                // has no local space: its inverse is inf/NaN, which additive blending would write into the HDR scene.
+                // Such a mesh covers no pixels anyway, so skip it.
+                const glm::dmat4 md(d.model);
+                const double det = glm::determinant(md);
+                if (!std::isfinite(det) || std::abs(det) < 1e-12) continue;
+                const glm::dvec4 camLocal = glm::inverse(md) * glm::dvec4(glm::dvec3(cameraPos), 1.0);
+                mat->setVec3IfPresent("uCameraPosLocal", glm::vec3(camLocal));
+            }
+            mat->bind(d.model, view, projection, d.meshC->instanceParams);
+            if (additive) d.meshC->mesh->drawGeometryOnly();
+            else          d.meshC->mesh->draw();
+        }
+    }
+}
+
 void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
     const glm::mat4& view, const glm::mat4& projection)
 {
@@ -72,12 +180,12 @@ void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& m
     glDepthFunc(GL_LESS);
     glDepthMask(GL_TRUE);
 
-    const GLint mvpLoc = glGetUniformLocation(m_gbufferShader, "uModelViewProjection");
-    const GLint prevMvpLoc = glGetUniformLocation(m_gbufferShader, "uPrevModelViewProjection");
-    const GLint normalMatLoc = glGetUniformLocation(m_gbufferShader, "uViewNormalMatrix");
+    const GLint mvpLoc = CachedUniformLocation(m_gbufferShader, "uModelViewProjection");
+    const GLint prevMvpLoc = CachedUniformLocation(m_gbufferShader, "uPrevModelViewProjection");
+    const GLint normalMatLoc = CachedUniformLocation(m_gbufferShader, "uViewNormalMatrix");
     // The default material adds the environment reflection while shading: SSR must then replace that share where it
     // hits instead of adding a second reflection on top (see the SSR trace's "replace" alpha).
-    const GLint hasEnvLoc = glGetUniformLocation(m_gbufferShader, "uHasEnvReflection");
+    const GLint hasEnvLoc = CachedUniformLocation(m_gbufferShader, "uHasEnvReflection");
     const float hasEnv = EnvironmentActive() ? 1.0f : 0.0f;
     const glm::mat4 viewProjection = projection * view;
     bool engineShaderBound = false;
@@ -86,8 +194,17 @@ void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& m
     // entities drop out; a new (or reused-id) entity starts with no motion.
     m_currModels.clear();
 
+    // GBuffer variants of lit materials may read the frame block (camera): this frame's, not the last probe face's.
+    const glm::vec3 cameraPos = glm::vec3(glm::inverse(view)[3]);
+    UploadFrameUniforms(cameraPos, false);
+
+    // Meshes that did not move since last frame (no object velocity) and can be instanced: drawn at the end, one
+    // instanced draw per MeshBuffer (the pillars and tiles).
+    static std::vector<DrawItem> still;   // render thread only; capacity reused
+    still.clear();
+
     static std::vector<OpaqueDraw> draws; // render thread only; kept to reuse its capacity
-    GatherOpaqueNearestFirst(meshQuery, glm::vec3(glm::inverse(view)[3]), ViewFrustum(viewProjection), draws);
+    GatherOpaqueNearestFirst(meshQuery, cameraPos, ViewFrustum(viewProjection), draws);
     for (const OpaqueDraw& d : draws) {
         const Entity entity = d.entity;
         MeshComponent* meshC = d.meshC;
@@ -114,6 +231,11 @@ void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& m
             continue;
         }
 
+        if (prevModel == model && m_gbufferShaderInstanced && meshC->mesh->canDrawInstanced()) {
+            still.push_back({ meshC, model });
+            continue;
+        }
+
         if (!engineShaderBound) {
             glUseProgram(m_gbufferShader);
             glUniform1f(hasEnvLoc, hasEnv);
@@ -128,6 +250,32 @@ void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& m
         glUniformMatrix3fv(normalMatLoc, 1, GL_FALSE, glm::value_ptr(normalMatrix));
 
         meshC->mesh->drawGBuffer(m_gbufferShader);
+    }
+
+    if (!still.empty()) {
+        // Runs of the same MeshBuffer, all instances uploaded at once.
+        std::stable_sort(still.begin(), still.end(), [](const DrawItem& a, const DrawItem& b) {
+            return a.meshC->mesh->bufferVAO() < b.meshC->mesh->bufferVAO();
+        });
+        static std::vector<InstancedVariant::Instance> instances;
+        instances.clear();
+        for (const DrawItem& d : still)
+            instances.push_back({ d.model, glm::vec4(0.0f), glm::vec4(0.0f) });
+        const GLintptr base = UploadInstances(instances.data(), instances.size());
+
+        glUseProgram(m_gbufferShaderInstanced);
+        glUniformMatrix4fv(CachedUniformLocation(m_gbufferShaderInstanced, "uViewProjection"), 1, GL_FALSE,
+            glm::value_ptr(viewProjection));
+        glUniformMatrix4fv(CachedUniformLocation(m_gbufferShaderInstanced, "uView"), 1, GL_FALSE, glm::value_ptr(view));
+        glUniform1f(CachedUniformLocation(m_gbufferShaderInstanced, "uHasEnvReflection"), hasEnv);
+        for (size_t i = 0; i < still.size();) {
+            size_t j = i + 1;
+            const GLuint vao = still[i].meshC->mesh->bufferVAO();
+            while (j < still.size() && still[j].meshC->mesh->bufferVAO() == vao) ++j;
+            still[i].meshC->mesh->drawGBufferInstanced(m_instanceVBO,
+                base + static_cast<GLintptr>(i * sizeof(InstancedVariant::Instance)), static_cast<GLsizei>(j - i));
+            i = j;
+        }
     }
 
     m_prevModels.swap(m_currModels);
@@ -146,9 +294,9 @@ void RenderSystem::LinearDepthPass(const glm::mat4& projection, GLuint fbo, int 
     glUseProgram(m_linearDepthShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_gbufferDepthTex);
-    glUniform1i(glGetUniformLocation(m_linearDepthShader, "uDepthTex"), 0);
-    glUniform1i(glGetUniformLocation(m_linearDepthShader, "uScale"), scale);
-    glUniformMatrix4fv(glGetUniformLocation(m_linearDepthShader, "uInvProjection"),
+    glUniform1i(CachedUniformLocation(m_linearDepthShader, "uDepthTex"), 0);
+    glUniform1i(CachedUniformLocation(m_linearDepthShader, "uScale"), scale);
+    glUniformMatrix4fv(CachedUniformLocation(m_linearDepthShader, "uInvProjection"),
         1, GL_FALSE, glm::value_ptr(glm::inverse(projection)));
 
     glBindVertexArray(m_quadVAO);
@@ -198,34 +346,34 @@ void RenderSystem::SSAOPass(const glm::mat4& projection)
     glUseProgram(m_ssaoShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_gbufferDepthTex);
-    glUniform1i(glGetUniformLocation(m_ssaoShader, "uDepthTex"), 0);
+    glUniform1i(CachedUniformLocation(m_ssaoShader, "uDepthTex"), 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, m_gbufferNormalTex);
-    glUniform1i(glGetUniformLocation(m_ssaoShader, "uNormalTex"), 1);
+    glUniform1i(CachedUniformLocation(m_ssaoShader, "uNormalTex"), 1);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, m_linearDepthTex);
-    glUniform1i(glGetUniformLocation(m_ssaoShader, "uLinearDepthTex"), 2);
-    glUniformMatrix4fv(glGetUniformLocation(m_ssaoShader, "uProjection"),
+    glUniform1i(CachedUniformLocation(m_ssaoShader, "uLinearDepthTex"), 2);
+    glUniformMatrix4fv(CachedUniformLocation(m_ssaoShader, "uProjection"),
         1, GL_FALSE, glm::value_ptr(projection));
-    glUniformMatrix4fv(glGetUniformLocation(m_ssaoShader, "uInvProjection"),
+    glUniformMatrix4fv(CachedUniformLocation(m_ssaoShader, "uInvProjection"),
         1, GL_FALSE, glm::value_ptr(invProjection));
-    glUniform1i(glGetUniformLocation(m_ssaoShader, "uKernelSize"),
+    glUniform1i(CachedUniformLocation(m_ssaoShader, "uKernelSize"),
         std::min(rs.getSSAOSamples(), (int)m_ssaoKernel.size()));
-    glUniform1f(glGetUniformLocation(m_ssaoShader, "uRadius"), rs.getSSAORadius());
-    glUniform1f(glGetUniformLocation(m_ssaoShader, "uBias"), rs.getSSAOBias());
-    glUniform1f(glGetUniformLocation(m_ssaoShader, "uIntensity"), rs.getSSAOIntensity());
-    glUniform1i(glGetUniformLocation(m_ssaoShader, "uScale"), m_ssaoScale);
+    glUniform1f(CachedUniformLocation(m_ssaoShader, "uRadius"), rs.getSSAORadius());
+    glUniform1f(CachedUniformLocation(m_ssaoShader, "uBias"), rs.getSSAOBias());
+    glUniform1f(CachedUniformLocation(m_ssaoShader, "uIntensity"), rs.getSSAOIntensity());
+    glUniform1i(CachedUniformLocation(m_ssaoShader, "uScale"), m_ssaoScale);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     glBindFramebuffer(GL_FRAMEBUFFER, m_ssaoBlurFBO);
     glUseProgram(m_ssaoBlurShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_ssaoTex);
-    glUniform1i(glGetUniformLocation(m_ssaoBlurShader, "uAOTex"), 0);
+    glUniform1i(CachedUniformLocation(m_ssaoBlurShader, "uAOTex"), 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, m_linearDepthTex);
-    glUniform1i(glGetUniformLocation(m_ssaoBlurShader, "uLinearDepthTex"), 1);
-    glUniform1f(glGetUniformLocation(m_ssaoBlurShader, "uRadius"), rs.getSSAORadius());
+    glUniform1i(CachedUniformLocation(m_ssaoBlurShader, "uLinearDepthTex"), 1);
+    glUniform1f(CachedUniformLocation(m_ssaoBlurShader, "uRadius"), rs.getSSAORadius());
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     glBindVertexArray(0);
@@ -312,6 +460,7 @@ void RenderSystem::CollectLightsPass(EntityManager& em, const glm::vec3& cameraP
     }
 
     m_lightCount = (int)lightVec.size();
+    m_cpuLights = lightVec;   // probe captures pick their nearest lights from it
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_lightSSBO);
     if (m_lightCount > 0)
@@ -362,15 +511,16 @@ void RenderSystem::ShadowPass(EntityManager& em, EntityManager::Query<MeshCompon
     glUseProgram(m_shadowShader);
 
     // Uniform locations once per pass (they were looked up by name per face, per light, per caster).
-    GLint locFaces[6];
-    for (int f = 0; f < 6; f++) {
-        const std::string uni = "uLightSpaceMatrices[" + std::to_string(f) + "]";
-        locFaces[f] = glGetUniformLocation(m_shadowShader, uni.c_str());
+    const GLint locFaces = CachedUniformLocation(m_shadowShader, "uLightSpaceMatrices");
+    const GLint locLightPos = CachedUniformLocation(m_shadowShader, "uLightPos");
+    const GLint locFarPlane = CachedUniformLocation(m_shadowShader, "uFarPlane");
+
+    // With the whole cube array attached (layered), one clear empties every slot. It used to be cleared per light,
+    // which on a layered attachment wipes ALL layers: only the last light kept its shadow map.
+    if (m_shadowLayerFromVS) {
+        glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, m_shadowCubeArray, 0);
+        glClear(GL_DEPTH_BUFFER_BIT);
     }
-    const GLint locLightPos = glGetUniformLocation(m_shadowShader, "uLightPos");
-    const GLint locFarPlane = glGetUniformLocation(m_shadowShader, "uFarPlane");
-    const GLint locLayer = glGetUniformLocation(m_shadowShader, "uCubeArrayLayer");
-    const GLint locModel = glGetUniformLocation(m_shadowShader, "uModel");
 
     // Which lights get a shadow slot. Only ones that can light something on screen (sphere touching the camera
     // frustum), and of those the nearest to the camera first: before, the first MAX_SHADOW_LIGHTS in ECS order won,
@@ -407,20 +557,42 @@ void RenderSystem::ShadowPass(EntityManager& em, EntityManager::Query<MeshCompon
     // into its radius: every shadowed light renders its 6 faces through a geometry shader, so drawing the whole scene
     // for a short-range light (e.g. a laser bolt's, radius 40, several alive at once) was most of the frame.
     struct Caster { const Mesh* mesh; glm::mat4 model; glm::vec3 center; float radius; bool bounded; };
-    std::vector<Caster> casters;
+    static std::vector<Caster> casters;   // render thread only; capacity reused
+    casters.clear();
     if (!candidates.empty()) {
         for (auto [me, meshC, xf] : meshQuery) {
             if (!meshC->enabled || !meshC->mesh || !meshC->castShadows || meshC->additive) continue;
+            // Every MeshBuffer has the instance attributes (MeshBufferLoader); a mesh without would need another path.
+            if (!meshC->mesh->canDrawInstanced()) continue;
             Caster c{ meshC->mesh.get(), xf->getModelMatrix(), glm::vec3(0.0f), 0.0f, false };
             c.bounded = meshC->mesh->worldBoundingSphere(c.model, c.center, c.radius);
             casters.push_back(c);
         }
+        // Sorted by MeshBuffer: the instances of each light come out in runs, one instanced draw per run.
+        std::stable_sort(casters.begin(), casters.end(), [](const Caster& a, const Caster& b) {
+            return a.mesh->bufferVAO() < b.mesh->bufferVAO();
+        });
     }
+
+    // Draws `instances` (all of one light, in MeshBuffer runs matching `runMesh`) with the bound shader.
+    static std::vector<InstancedVariant::Instance> instances;   // render thread only
+    static std::vector<const Mesh*> runMesh;                     // mesh of each instance
+    auto drawInstances = [&]() {
+        if (instances.empty()) return;
+        const GLintptr base = UploadInstances(instances.data(), instances.size());
+        for (size_t i = 0; i < instances.size();) {
+            size_t j = i + 1;
+            const GLuint vao = runMesh[i]->bufferVAO();
+            while (j < instances.size() && runMesh[j]->bufferVAO() == vao) ++j;
+            runMesh[i]->drawGeometryInstanced(m_instanceVBO,
+                base + static_cast<GLintptr>(i * sizeof(InstancedVariant::Instance)), static_cast<GLsizei>(j - i));
+            i = j;
+        }
+        m_shadowCasterDraws += static_cast<int>(instances.size());
+    };
 
     int shadowIdx = 0;
     for (const Candidate& cand : candidates) {
-        glClear(GL_DEPTH_BUFFER_BIT);
-
         const glm::vec3 pos = cand.pos;
         const float     farPlane = cand.light->radius;
 
@@ -436,22 +608,58 @@ void RenderSystem::ShadowPass(EntityManager& em, EntityManager::Query<MeshCompon
             shadowProj * glm::lookAt(pos, pos + glm::vec3(0, 0,-1), glm::vec3(0,-1, 0)),
         };
 
-        for (int f = 0; f < 6; f++)
-            glUniformMatrix4fv(locFaces[f], 1, GL_FALSE, glm::value_ptr(views[f]));
+        glUniformMatrix4fv(locFaces, 6, GL_FALSE, glm::value_ptr(views[0]));
         glUniform3fv(locLightPos, 1, glm::value_ptr(pos));
         glUniform1f(locFarPlane, farPlane);
-        glUniform1i(locLayer, shadowIdx * 6);
 
-        for (const Caster& c : casters) {
-            // Outside the light's sphere: beyond farPlane in every face, it can't write any depth.
-            if (c.bounded) {
-                const glm::vec3 d = c.center - pos;
-                const float reach = farPlane + c.radius;
-                if (glm::dot(d, d) > reach * reach) continue;
+        // Faces each caster can write to: its bounding sphere against the face's 90-degree frustum. Most casters of a
+        // short-range light (a bolt flying over the tiles) fall in one or two faces, not six.
+        const int layerBase = shadowIdx * 6;
+        static std::vector<std::pair<const Caster*, uint8_t>> reached;   // caster, face mask
+        reached.clear();
+        {
+            ViewFrustum faceFrustum[6] = { ViewFrustum(views[0]), ViewFrustum(views[1]), ViewFrustum(views[2]),
+                                           ViewFrustum(views[3]), ViewFrustum(views[4]), ViewFrustum(views[5]) };
+            for (const Caster& c : casters) {
+                uint8_t mask = 0x3F;
+                if (c.bounded) {
+                    // Outside the light's sphere: beyond farPlane in every face, it can't write any depth.
+                    const glm::vec3 d = c.center - pos;
+                    const float reach = farPlane + c.radius;
+                    if (glm::dot(d, d) > reach * reach) continue;
+                    mask = 0;
+                    for (int f = 0; f < 6; f++)
+                        if (faceFrustum[f].SphereVisible(c.center, c.radius)) mask |= uint8_t(1u << f);
+                }
+                if (mask) reached.emplace_back(&c, mask);
             }
-            glUniformMatrix4fv(locModel, 1, GL_FALSE, glm::value_ptr(c.model));
-            c.mesh->drawDepthOnly(glm::mat4(1.0f), m_shadowShader);
-            m_shadowCasterDraws++;
+        }
+
+        if (m_shadowLayerFromVS) {
+            // One pass for all six faces: an instance per (caster, face it reaches), each writing its own layer.
+            instances.clear();
+            runMesh.clear();
+            for (const auto& [c, mask] : reached)
+                for (int f = 0; f < 6; f++)
+                    if (mask & (1u << f)) {
+                        instances.push_back({ c->model, glm::vec4(float(f), float(layerBase + f), 0.0f, 0.0f), glm::vec4(0.0f) });
+                        runMesh.push_back(c->mesh);
+                    }
+            drawInstances();
+        } else {
+            // One face at a time: attach its layer, clear it, draw what reaches it.
+            for (int f = 0; f < 6; f++) {
+                glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, m_shadowCubeArray, 0, layerBase + f);
+                glClear(GL_DEPTH_BUFFER_BIT);
+                instances.clear();
+                runMesh.clear();
+                for (const auto& [c, mask] : reached)
+                    if (mask & (1u << f)) {
+                        instances.push_back({ c->model, glm::vec4(float(f), float(layerBase + f), 0.0f, 0.0f), glm::vec4(0.0f) });
+                        runMesh.push_back(c->mesh);
+                    }
+                drawInstances();
+            }
         }
 
         GPUShadowData sd;
@@ -491,7 +699,9 @@ void RenderSystem::DirShadowPass(EntityManager::Query<MeshComponent, Transform>&
 
     const auto& rs = RenderSettings::instance();
     const int   res = m_dirShadowRes;
-    const int   cascades = m_dirCascadeCount;
+    // A probe capture (6 faces, low resolution) gets one cascade over the whole shadow distance: the full set for every
+    // face multiplied the cost of a capture.
+    const int   cascades = probeCapture ? 1 : m_dirCascadeCount;
     const float shadowFar = std::max(std::min(cameraFar, rs.getDirShadowDistance()), cameraNear + 1.0f);
 
     // How far beyond each cascade's sphere, toward the light, casters still get their real depth (past that they're
@@ -524,8 +734,8 @@ void RenderSystem::DirShadowPass(EntityManager::Query<MeshComponent, Transform>&
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glEnable(GL_DEPTH_CLAMP);
     glUseProgram(m_dirShadowShader);
-    const GLint locLightSpace = glGetUniformLocation(m_dirShadowShader, "uLightSpaceMatrix");
-    const GLint locModel = glGetUniformLocation(m_dirShadowShader, "uModel");
+    const GLint locLightSpace = CachedUniformLocation(m_dirShadowShader, "uLightSpaceMatrix");
+    const GLint locModel = CachedUniformLocation(m_dirShadowShader, "uModel");
 
     // Casters gathered once (model + world bounding sphere); each cascade then draws only those inside its box.
     struct DirCaster { const Mesh* mesh; glm::mat4 model; glm::vec3 center; float radius; bool bounded; };
@@ -579,6 +789,8 @@ void RenderSystem::DirShadowPass(EntityManager::Query<MeshComponent, Transform>&
         glClear(GL_DEPTH_BUFFER_BIT);
         glUniformMatrix4fv(locLightSpace, 1, GL_FALSE, glm::value_ptr(lightSpace));
 
+        static std::vector<const DirCaster*> batched;   // render thread only; capacity reused
+        batched.clear();
         for (const DirCaster& c : casters) {
             // Outside the cascade's ortho box: beside it (x/y) or beyond its far side. Not on the near side: depth
             // clamp keeps casters between the light and the near plane, and those still shadow the slice.
@@ -587,8 +799,34 @@ void RenderSystem::DirShadowPass(EntityManager::Query<MeshComponent, Transform>&
                 const float reach = radius + c.radius;
                 if (std::abs(v.x) > reach || std::abs(v.y) > reach || -v.z - c.radius > depthRange) continue;
             }
+            if (m_dirShadowShaderInstanced && c.mesh->canDrawInstanced()) { batched.push_back(&c); continue; }
             glUniformMatrix4fv(locModel, 1, GL_FALSE, glm::value_ptr(c.model));
-            c.mesh->drawDepthOnly(glm::mat4(1.0f), m_dirShadowShader);
+            c.mesh->drawGeometryOnly();
+        }
+
+        // Casters sharing a MeshBuffer (the pillars, the tiles): one instanced draw per buffer.
+        if (!batched.empty()) {
+            std::stable_sort(batched.begin(), batched.end(), [](const DirCaster* a, const DirCaster* b) {
+                return a->mesh->bufferVAO() < b->mesh->bufferVAO();
+            });
+            static std::vector<InstancedVariant::Instance> instances;
+            instances.clear();
+            for (const DirCaster* c : batched)
+                instances.push_back({ c->model, glm::vec4(0.0f), glm::vec4(0.0f) });
+            const GLintptr base = UploadInstances(instances.data(), instances.size());
+
+            glUseProgram(m_dirShadowShaderInstanced);
+            glUniformMatrix4fv(CachedUniformLocation(m_dirShadowShaderInstanced, "uLightSpaceMatrix"), 1, GL_FALSE,
+                glm::value_ptr(lightSpace));
+            for (size_t i = 0; i < batched.size();) {
+                size_t j = i + 1;
+                const GLuint vao = batched[i]->mesh->bufferVAO();
+                while (j < batched.size() && batched[j]->mesh->bufferVAO() == vao) ++j;
+                batched[i]->mesh->drawGeometryInstanced(m_instanceVBO,
+                    base + static_cast<GLintptr>(i * sizeof(InstancedVariant::Instance)), static_cast<GLsizei>(j - i));
+                i = j;
+            }
+            glUseProgram(m_dirShadowShader);
         }
 
         sliceNear = sliceFar;
@@ -632,13 +870,13 @@ void RenderSystem::LightCullPass(const glm::mat4& view, const glm::mat4& project
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, LightGrid::kBinding, m_lightGridSSBO);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, useDepth ? m_gbufferDepthTex : m_whiteTex);
-    glUniform1i(glGetUniformLocation(m_lightCullShader, "uDepthTex"), 0);
-    glUniform1i(glGetUniformLocation(m_lightCullShader, "uUseDepth"), useDepth ? 1 : 0);
-    glUniform1i(glGetUniformLocation(m_lightCullShader, "uLightCount"), m_lightCount);
-    glUniform2i(glGetUniformLocation(m_lightCullShader, "uScreenSize"), m_screenW, m_screenH);
-    glUniform1i(glGetUniformLocation(m_lightCullShader, "uTilesX"), tilesX);
-    glUniformMatrix4fv(glGetUniformLocation(m_lightCullShader, "uView"), 1, GL_FALSE, glm::value_ptr(view));
-    glUniformMatrix4fv(glGetUniformLocation(m_lightCullShader, "uInvProjection"), 1, GL_FALSE,
+    glUniform1i(CachedUniformLocation(m_lightCullShader, "uDepthTex"), 0);
+    glUniform1i(CachedUniformLocation(m_lightCullShader, "uUseDepth"), useDepth ? 1 : 0);
+    glUniform1i(CachedUniformLocation(m_lightCullShader, "uLightCount"), m_lightCount);
+    glUniform2i(CachedUniformLocation(m_lightCullShader, "uScreenSize"), m_screenW, m_screenH);
+    glUniform1i(CachedUniformLocation(m_lightCullShader, "uTilesX"), tilesX);
+    glUniformMatrix4fv(CachedUniformLocation(m_lightCullShader, "uView"), 1, GL_FALSE, glm::value_ptr(view));
+    glUniformMatrix4fv(CachedUniformLocation(m_lightCullShader, "uInvProjection"), 1, GL_FALSE,
         glm::value_ptr(glm::inverse(projection)));
 
     glDispatchCompute((GLuint)tilesX, (GLuint)tilesY, 1);
@@ -650,10 +888,12 @@ void RenderSystem::LightCullPass(const glm::mat4& view, const glm::mat4& project
     m_lightGridReady = true;
 }
 
-void RenderSystem::BindLightingInputs(bool probeCapture)
+void RenderSystem::BindLightingInputs(bool probeCapture, const glm::vec3& cameraPos)
 {
-    // Point light SSBO + shadow SSBO
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_lightSSBO);
+    UploadFrameUniforms(cameraPos, probeCapture);
+
+    // Point light SSBO + shadow SSBO (a probe capture: only the lights nearest the probe, UploadCaptureLights)
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, (probeCapture && m_probeLightSSBO) ? m_probeLightSSBO : m_lightSSBO);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_shadowDataSSBO);
 
     // Directional light UBO
@@ -702,32 +942,33 @@ void RenderSystem::UnbindLightingInputs()
     glBindSampler(6, 0);
 }
 
-void RenderSystem::SetLightingUniforms(Material* mat, const glm::vec3& cameraPos, bool probeCapture)
+void RenderSystem::UploadFrameUniforms(const glm::vec3& cameraPos, bool probeCapture)
 {
-    // Pipeline state offered to every material, set only if the shader has it.
+    // Pipeline state every lit material reads, once per viewpoint instead of ~20 uniforms per material per draw.
     const auto& rs = RenderSettings::instance();
-    mat->setVec3IfPresent("uCameraPos", cameraPos);
-    mat->setIntIfPresent("uShadowCubeArray", 5);
-    mat->setIntIfPresent("uShadowCubeArrayCmp", 8);
-    mat->setIntIfPresent("uDirShadowMap", 6);
-    mat->setIntIfPresent("uDirShadowDepth", 9);
-    mat->setIntIfPresent("uSSAOTex", 7);
-    mat->setIntIfPresent("uSSAOScale", probeCapture ? 1 : m_ssaoScale);
-    mat->setIntIfPresent("uShadowCount", probeCapture ? 0 : m_shadowCount);
-    mat->setIntIfPresent("uLightCount", m_lightCount);
+    FrameUniforms::Block b{};
+    b.cameraPos = cameraPos;
+    b.shadowCount = probeCapture ? 0 : m_shadowCount;
+    b.lightCount = probeCapture ? m_captureLightCount : m_lightCount;
+    b.shadowRes = m_shadowRes;
+    b.dirShadowRes = m_dirShadowRes;
+    b.ssaoScale = probeCapture ? 1 : m_ssaoScale;
+    // PCSS taps (x/y: point blocker search / PCF, z/w: directional), from the shadow filter quality.
+    b.shadowSamples = glm::ivec4(rs.getShadowBlockerSamples(), rs.getPointShadowPCFSamples(),
+        rs.getShadowBlockerSamples(), rs.getDirShadowPCFSamples());
     // A probe capture is another viewpoint and resolution: the tile lists don't apply to it.
-    mat->setIntIfPresent("uLightGridEnabled", (!probeCapture && m_lightGridReady) ? 1 : 0);
-    mat->setIntIfPresent("uLightGridTilesX", m_lightGridTilesX);
-    mat->setIntIfPresent("uShadowRes", m_shadowRes);
-    mat->setIntIfPresent("uDirShadowRes", m_dirShadowRes);
+    b.lightGridEnabled = (!probeCapture && m_lightGridReady) ? 1 : 0;
+    b.lightGridTilesX = m_lightGridTilesX;
+    b.envEnabled = EnvironmentActive() ? 1 : 0;
+    b.envProbeCount = probeCapture ? 0 : m_envProbeCount;
+    b.envMaxLod = (float)std::max(m_envMips - 1, 0);
+    b.envIntensity = rs.getEnvIntensity();
+    b.envDebugView = (!probeCapture && rs.getEnvDebugView()) ? 1 : 0;
 
-    mat->setIntIfPresent("uEnvPrefiltered", EnvLighting::kPrefilteredUnit);
-    mat->setIntIfPresent("uEnvBrdfLUT", EnvLighting::kBrdfLutUnit);
-    mat->setIntIfPresent("uEnvEnabled", EnvironmentActive() ? 1 : 0);
-    mat->setIntIfPresent("uEnvProbeCount", probeCapture ? 0 : m_envProbeCount);
-    mat->setFloatIfPresent("uEnvMaxLod", (float)std::max(m_envMips - 1, 0));
-    mat->setFloatIfPresent("uEnvIntensity", rs.getEnvIntensity());
-    mat->setIntIfPresent("uEnvDebugView", (!probeCapture && rs.getEnvDebugView()) ? 1 : 0);
+    glBindBuffer(GL_UNIFORM_BUFFER, m_frameUBO);
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(b), &b);
+    glBindBuffer(GL_UNIFORM_BUFFER, 0);
+    glBindBufferBase(GL_UNIFORM_BUFFER, FrameUniforms::kBinding, m_frameUBO);
 }
 
 void RenderSystem::ShadingPass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
@@ -770,23 +1011,17 @@ void RenderSystem::ShadingPass(EntityManager::Query<MeshComponent, Transform>& m
         glDepthFunc(GL_LESS);
     }
 
-    BindLightingInputs(false);
+    BindLightingInputs(false, cameraPos);
 
     // Additive meshes are left out here: see AdditivePass.
     static std::vector<OpaqueDraw> draws; // render thread only; kept to reuse its capacity
     GatherOpaqueNearestFirst(meshQuery, cameraPos, ViewFrustum(projection * view), draws);
-    for (const OpaqueDraw& d : draws) {
-        MeshComponent* meshC = d.meshC;
-        Transform* transform = d.transform;
-
-        // Set BEFORE bind: Material::bind() uploads them, so afterwards they'd only reach the GPU next frame.
-        if (Material* mat = meshC->mesh->getMaterial())
-            SetLightingUniforms(mat, cameraPos, false);
-
-        glm::mat4 model = transform->getModelMatrix();
-        meshC->mesh->bindMaterial(model, view, projection);
-        meshC->mesh->draw();
-    }
+    static std::vector<DrawItem> items;   // render thread only; capacity reused
+    items.clear();
+    for (const OpaqueDraw& d : draws)
+        items.push_back({ d.meshC, d.transform->getModelMatrix() });
+    // The 121 pillars and 25 tiles share their MeshBuffer and the default Material: one instanced draw each.
+    DrawItemsBatched(items, view, projection, cameraPos, false);
 
     UnbindLightingInputs();
 
@@ -818,12 +1053,13 @@ void RenderSystem::AdditivePass(EntityManager::Query<MeshComponent, Transform>& 
     // The visible additive meshes, gathered first so nothing is touched when none are on screen (most of the 220 beams
     // are off-screen at the follow camera's distance).
     const ViewFrustum frustum(projection * view);
-    static std::vector<std::pair<MeshComponent*, Transform*>> visible;   // render thread only; capacity reused
+    static std::vector<DrawItem> visible;   // render thread only; capacity reused
     visible.clear();
     for (auto [entity, meshC, transform] : meshQuery) {
         if (!meshC->enabled || !meshC->mesh || !meshC->additive) continue;
-        if (!frustum.MeshVisible(*meshC->mesh, transform->getModelMatrix())) continue;
-        visible.emplace_back(meshC, transform);
+        const glm::mat4 model = transform->getModelMatrix();
+        if (!frustum.MeshVisible(*meshC->mesh, model)) continue;
+        visible.push_back({ meshC, model });
     }
     if (visible.empty()) return;
 
@@ -847,34 +1083,8 @@ void RenderSystem::AdditivePass(EntityManager::Query<MeshComponent, Transform>& 
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
 
-    for (auto [meshC, transform] : visible) {
-        const glm::mat4 model = transform->getModelMatrix();
-
-        // A material whose shader failed to compile binds nothing: drawing anyway would run the PREVIOUS program with
-        // this mesh and garbage uniforms (colourful blobs on drivers that reject the shader). Skip it.
-        Material* mat = meshC->mesh->getMaterial();
-        if (!mat || !mat->getProgram()) continue;
-
-        // Set before bind: Material::bind() is what uploads the uniform map. Optional:
-        // an additive shader that never looks at the camera is fine too.
-        {
-            mat->setVec3IfPresent("uCameraPos", cameraPos);
-
-            // Camera in the mesh's local space (raymarched volumes), inverted here in double rather than per vertex in
-            // the shader. A (near-)singular model (zero scale) has no local space: its inverse is inf/NaN, which
-            // additive blending would write into the HDR scene. Such a mesh covers no pixels anyway, so skip it.
-            if (mat->hasUniform("uCameraPosLocal")) {
-                const glm::dmat4 m(model);
-                const double det = glm::determinant(m);
-                if (!std::isfinite(det) || std::abs(det) < 1e-12) continue;
-                const glm::dvec4 camLocal = glm::inverse(m) * glm::dvec4(glm::dvec3(cameraPos), 1.0);
-                mat->setVec3IfPresent("uCameraPosLocal", glm::vec3(camLocal));
-            }
-        }
-
-        meshC->mesh->bindMaterial(model, view, projection);
-        meshC->mesh->drawGeometryOnly();
-    }
+    // The laser beams share one Material (their state is in MeshComponent::instanceParams): one instanced draw.
+    DrawItemsBatched(visible, view, projection, cameraPos, true);
 
     glDepthMask(GL_TRUE);
     glBlendFuncSeparate(srcRGB, dstRGB, srcA, dstA);
@@ -908,9 +1118,9 @@ void RenderSystem::SSRPass(const glm::mat4& projection)
     glUseProgram(m_ssrCopyShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_hdrColorTex);
-    glUniform1i(glGetUniformLocation(m_ssrCopyShader, "uHDRBuffer"), 0);
+    glUniform1i(CachedUniformLocation(m_ssrCopyShader, "uHDRBuffer"), 0);
     // Well past tonemap white (~11): reflections of emissive stuff still bloom, without one pixel dominating a mip.
-    glUniform1f(glGetUniformLocation(m_ssrCopyShader, "uMaxLuminance"), 64.0f);
+    glUniform1f(CachedUniformLocation(m_ssrCopyShader, "uMaxLuminance"), 64.0f);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     glBindTexture(GL_TEXTURE_2D, m_ssrSceneTex);
@@ -925,34 +1135,34 @@ void RenderSystem::SSRPass(const glm::mat4& projection)
     glUseProgram(m_ssrShader);
 
     // Unit 0 already holds the scene copy.
-    glUniform1i(glGetUniformLocation(m_ssrShader, "uSceneTex"), 0);
+    glUniform1i(CachedUniformLocation(m_ssrShader, "uSceneTex"), 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, m_gbufferDepthTex);
-    glUniform1i(glGetUniformLocation(m_ssrShader, "uDepthTex"), 1);
+    glUniform1i(CachedUniformLocation(m_ssrShader, "uDepthTex"), 1);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, m_gbufferNormalTex);
-    glUniform1i(glGetUniformLocation(m_ssrShader, "uNormalTex"), 2);
+    glUniform1i(CachedUniformLocation(m_ssrShader, "uNormalTex"), 2);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, m_gbufferMaterialTex);
-    glUniform1i(glGetUniformLocation(m_ssrShader, "uMaterialTex"), 3);
+    glUniform1i(CachedUniformLocation(m_ssrShader, "uMaterialTex"), 3);
     glActiveTexture(GL_TEXTURE4);
     glBindTexture(GL_TEXTURE_2D, m_gbufferAlbedoTex);
-    glUniform1i(glGetUniformLocation(m_ssrShader, "uAlbedoTex"), 4);
+    glUniform1i(CachedUniformLocation(m_ssrShader, "uAlbedoTex"), 4);
     glActiveTexture(GL_TEXTURE5);
     glBindTexture(GL_TEXTURE_2D, SSRLinearDepthTex());
-    glUniform1i(glGetUniformLocation(m_ssrShader, "uLinearDepthTex"), 5);
-    glUniform1i(glGetUniformLocation(m_ssrShader, "uScale"), m_ssrScale);
+    glUniform1i(CachedUniformLocation(m_ssrShader, "uLinearDepthTex"), 5);
+    glUniform1i(CachedUniformLocation(m_ssrShader, "uScale"), m_ssrScale);
 
-    glUniformMatrix4fv(glGetUniformLocation(m_ssrShader, "uProjection"),
+    glUniformMatrix4fv(CachedUniformLocation(m_ssrShader, "uProjection"),
         1, GL_FALSE, glm::value_ptr(projection));
-    glUniformMatrix4fv(glGetUniformLocation(m_ssrShader, "uInvProjection"),
+    glUniformMatrix4fv(CachedUniformLocation(m_ssrShader, "uInvProjection"),
         1, GL_FALSE, glm::value_ptr(invProjection));
-    glUniform1i(glGetUniformLocation(m_ssrShader, "uSteps"), rs.getSSRSteps());
-    glUniform1f(glGetUniformLocation(m_ssrShader, "uMaxDistance"), rs.getSSRMaxDistance());
-    glUniform1f(glGetUniformLocation(m_ssrShader, "uThickness"), rs.getSSRThickness());
-    glUniform1f(glGetUniformLocation(m_ssrShader, "uMaxRoughness"), rs.getSSRMaxRoughness());
-    glUniform1f(glGetUniformLocation(m_ssrShader, "uIntensity"), rs.getSSRIntensity());
-    glUniform1f(glGetUniformLocation(m_ssrShader, "uMaxLod"), (float)(m_ssrSceneMips - 1));
+    glUniform1i(CachedUniformLocation(m_ssrShader, "uSteps"), rs.getSSRSteps());
+    glUniform1f(CachedUniformLocation(m_ssrShader, "uMaxDistance"), rs.getSSRMaxDistance());
+    glUniform1f(CachedUniformLocation(m_ssrShader, "uThickness"), rs.getSSRThickness());
+    glUniform1f(CachedUniformLocation(m_ssrShader, "uMaxRoughness"), rs.getSSRMaxRoughness());
+    glUniform1f(CachedUniformLocation(m_ssrShader, "uIntensity"), rs.getSSRIntensity());
+    glUniform1f(CachedUniformLocation(m_ssrShader, "uMaxLod"), (float)(m_ssrSceneMips - 1));
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     // 3. Full-res composite. Premultiplied: plain add when alpha is 0, partial replace otherwise (see the shaders).
@@ -966,11 +1176,11 @@ void RenderSystem::SSRPass(const glm::mat4& projection)
     glUseProgram(m_ssrCompositeShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_ssrTraceTex);
-    glUniform1i(glGetUniformLocation(m_ssrCompositeShader, "uTraceTex"), 0);
-    glUniform1i(glGetUniformLocation(m_ssrCompositeShader, "uLinearDepthTex"), 5);
-    glUniform1i(glGetUniformLocation(m_ssrCompositeShader, "uDepthTex"), 1);
-    glUniform1i(glGetUniformLocation(m_ssrCompositeShader, "uScale"), m_ssrScale);
-    glUniformMatrix4fv(glGetUniformLocation(m_ssrCompositeShader, "uInvProjection"),
+    glUniform1i(CachedUniformLocation(m_ssrCompositeShader, "uTraceTex"), 0);
+    glUniform1i(CachedUniformLocation(m_ssrCompositeShader, "uLinearDepthTex"), 5);
+    glUniform1i(CachedUniformLocation(m_ssrCompositeShader, "uDepthTex"), 1);
+    glUniform1i(CachedUniformLocation(m_ssrCompositeShader, "uScale"), m_ssrScale);
+    glUniformMatrix4fv(CachedUniformLocation(m_ssrCompositeShader, "uInvProjection"),
         1, GL_FALSE, glm::value_ptr(invProjection));
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
@@ -1008,16 +1218,16 @@ void RenderSystem::MotionBlurPass(const glm::mat4& viewProjection, float deltaTi
     glUseProgram(m_mbVelocityShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_gbufferDepthTex);
-    glUniform1i(glGetUniformLocation(m_mbVelocityShader, "uDepthTex"), 0);
+    glUniform1i(CachedUniformLocation(m_mbVelocityShader, "uDepthTex"), 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, m_gbufferVelocityTex);
-    glUniform1i(glGetUniformLocation(m_mbVelocityShader, "uObjectVelocityTex"), 1);
-    glUniformMatrix4fv(glGetUniformLocation(m_mbVelocityShader, "uInvViewProjection"),
+    glUniform1i(CachedUniformLocation(m_mbVelocityShader, "uObjectVelocityTex"), 1);
+    glUniformMatrix4fv(CachedUniformLocation(m_mbVelocityShader, "uInvViewProjection"),
         1, GL_FALSE, glm::value_ptr(glm::inverse(viewProjection)));
-    glUniformMatrix4fv(glGetUniformLocation(m_mbVelocityShader, "uPrevViewProjection"),
+    glUniformMatrix4fv(CachedUniformLocation(m_mbVelocityShader, "uPrevViewProjection"),
         1, GL_FALSE, glm::value_ptr(m_prevViewProjection));
-    glUniform1f(glGetUniformLocation(m_mbVelocityShader, "uExposureScale"), exposureScale);
-    glUniform1f(glGetUniformLocation(m_mbVelocityShader, "uMaxRadius"), (float)m_mbTile);
+    glUniform1f(CachedUniformLocation(m_mbVelocityShader, "uExposureScale"), exposureScale);
+    glUniform1f(CachedUniformLocation(m_mbVelocityShader, "uMaxRadius"), (float)m_mbTile);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     // 2. Largest velocity per tile.
@@ -1026,15 +1236,15 @@ void RenderSystem::MotionBlurPass(const glm::mat4& viewProjection, float deltaTi
     glUseProgram(m_mbTileMaxShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_mbVelocityTex);
-    glUniform1i(glGetUniformLocation(m_mbTileMaxShader, "uVelocityTex"), 0);
-    glUniform1i(glGetUniformLocation(m_mbTileMaxShader, "uTile"), m_mbTile);
+    glUniform1i(CachedUniformLocation(m_mbTileMaxShader, "uVelocityTex"), 0);
+    glUniform1i(CachedUniformLocation(m_mbTileMaxShader, "uTile"), m_mbTile);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     // 3. ...and over each tile's 3x3 neighbourhood: any blur that can reach a pixel starts at most one tile away.
     glBindFramebuffer(GL_FRAMEBUFFER, m_mbNeighborMaxFBO);
     glUseProgram(m_mbNeighborMaxShader);
     glBindTexture(GL_TEXTURE_2D, m_mbTileMaxTex);
-    glUniform1i(glGetUniformLocation(m_mbNeighborMaxShader, "uTileMaxTex"), 0);
+    glUniform1i(CachedUniformLocation(m_mbNeighborMaxShader, "uTileMaxTex"), 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     // 4. Source copy of the scene: the gather reads it while writing into m_hdrFBO.
@@ -1053,19 +1263,19 @@ void RenderSystem::MotionBlurPass(const glm::mat4& viewProjection, float deltaTi
     glUseProgram(m_mbGatherShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_mbSourceTex);
-    glUniform1i(glGetUniformLocation(m_mbGatherShader, "uSourceTex"), 0);
+    glUniform1i(CachedUniformLocation(m_mbGatherShader, "uSourceTex"), 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, m_mbVelocityTex);
-    glUniform1i(glGetUniformLocation(m_mbGatherShader, "uVelocityTex"), 1);
+    glUniform1i(CachedUniformLocation(m_mbGatherShader, "uVelocityTex"), 1);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, m_mbNeighborMaxTex);
-    glUniform1i(glGetUniformLocation(m_mbGatherShader, "uNeighborMaxTex"), 2);
+    glUniform1i(CachedUniformLocation(m_mbGatherShader, "uNeighborMaxTex"), 2);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, m_linearDepthTex);
-    glUniform1i(glGetUniformLocation(m_mbGatherShader, "uLinearDepthTex"), 3);
-    glUniform1i(glGetUniformLocation(m_mbGatherShader, "uDepthScale"), m_ssaoScale);
-    glUniform1i(glGetUniformLocation(m_mbGatherShader, "uTile"), m_mbTile);
-    glUniform1i(glGetUniformLocation(m_mbGatherShader, "uSamples"), rs.getMotionBlurSamples());
+    glUniform1i(CachedUniformLocation(m_mbGatherShader, "uLinearDepthTex"), 3);
+    glUniform1i(CachedUniformLocation(m_mbGatherShader, "uDepthScale"), m_ssaoScale);
+    glUniform1i(CachedUniformLocation(m_mbGatherShader, "uTile"), m_mbTile);
+    glUniform1i(CachedUniformLocation(m_mbGatherShader, "uSamples"), rs.getMotionBlurSamples());
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     glBindVertexArray(0);
@@ -1087,26 +1297,26 @@ void RenderSystem::TonemapPass()
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_hdrColorTex);
-    glUniform1i(glGetUniformLocation(m_tonemapShader, "uHDRBuffer"), 0);
+    glUniform1i(CachedUniformLocation(m_tonemapShader, "uHDRBuffer"), 0);
 
     const bool bloomOn = rs.getBloomEnabled();
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, bloomOn ? m_bloomPingTex : 0);
-    glUniform1i(glGetUniformLocation(m_tonemapShader, "uBloomTex"), 1);
-    glUniform1i(glGetUniformLocation(m_tonemapShader, "uBloomEnabled"), bloomOn ? 1 : 0);
-    glUniform1f(glGetUniformLocation(m_tonemapShader, "uBloomStrength"), rs.getBloomStrength());
+    glUniform1i(CachedUniformLocation(m_tonemapShader, "uBloomTex"), 1);
+    glUniform1i(CachedUniformLocation(m_tonemapShader, "uBloomEnabled"), bloomOn ? 1 : 0);
+    glUniform1f(CachedUniformLocation(m_tonemapShader, "uBloomStrength"), rs.getBloomStrength());
 
-    glUniform1f(glGetUniformLocation(m_tonemapShader, "uExposure"), rs.getExposure());
-    glUniform1i(glGetUniformLocation(m_tonemapShader, "uFilmicEnabled"), rs.getFilmicEnabled() ? 1 : 0);
-    glUniform1f(glGetUniformLocation(m_tonemapShader, "uGamma"), rs.getGamma());
+    glUniform1f(CachedUniformLocation(m_tonemapShader, "uExposure"), rs.getExposure());
+    glUniform1i(CachedUniformLocation(m_tonemapShader, "uFilmicEnabled"), rs.getFilmicEnabled() ? 1 : 0);
+    glUniform1f(CachedUniformLocation(m_tonemapShader, "uGamma"), rs.getGamma());
 
-    glUniform1f(glGetUniformLocation(m_tonemapShader, "uA"), rs.getFilmicShoulder());
-    glUniform1f(glGetUniformLocation(m_tonemapShader, "uB"), rs.getFilmicLinearStrength());
-    glUniform1f(glGetUniformLocation(m_tonemapShader, "uC"), rs.getFilmicLinearAngle());
-    glUniform1f(glGetUniformLocation(m_tonemapShader, "uD"), rs.getFilmicToeStrength());
-    glUniform1f(glGetUniformLocation(m_tonemapShader, "uE"), rs.getFilmicToeNumerator());
-    glUniform1f(glGetUniformLocation(m_tonemapShader, "uF"), rs.getFilmicToeDenominator());
-    glUniform1f(glGetUniformLocation(m_tonemapShader, "uW"), rs.getFilmicLinearWhite());
+    glUniform1f(CachedUniformLocation(m_tonemapShader, "uA"), rs.getFilmicShoulder());
+    glUniform1f(CachedUniformLocation(m_tonemapShader, "uB"), rs.getFilmicLinearStrength());
+    glUniform1f(CachedUniformLocation(m_tonemapShader, "uC"), rs.getFilmicLinearAngle());
+    glUniform1f(CachedUniformLocation(m_tonemapShader, "uD"), rs.getFilmicToeStrength());
+    glUniform1f(CachedUniformLocation(m_tonemapShader, "uE"), rs.getFilmicToeNumerator());
+    glUniform1f(CachedUniformLocation(m_tonemapShader, "uF"), rs.getFilmicToeDenominator());
+    glUniform1f(CachedUniformLocation(m_tonemapShader, "uW"), rs.getFilmicLinearWhite());
 
     glBindVertexArray(m_quadVAO);
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -1130,8 +1340,8 @@ void RenderSystem::BloomPass()
     glUseProgram(m_bloomThreshShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_hdrColorTex);
-    glUniform1i(glGetUniformLocation(m_bloomThreshShader, "uHDRBuffer"), 0);
-    glUniform1f(glGetUniformLocation(m_bloomThreshShader, "uThreshold"), rs.getBloomThreshold());
+    glUniform1i(CachedUniformLocation(m_bloomThreshShader, "uHDRBuffer"), 0);
+    glUniform1f(CachedUniformLocation(m_bloomThreshShader, "uThreshold"), rs.getBloomThreshold());
     glBindVertexArray(m_quadVAO);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
@@ -1141,10 +1351,10 @@ void RenderSystem::BloomPass()
     glUseProgram(m_bloomKawaseShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_bloomThreshTex);
-    glUniform1i(glGetUniformLocation(m_bloomKawaseShader, "uTex"), 0);
-    glUniform2f(glGetUniformLocation(m_bloomKawaseShader, "uTexelSize"),
+    glUniform1i(CachedUniformLocation(m_bloomKawaseShader, "uTex"), 0);
+    glUniform2f(CachedUniformLocation(m_bloomKawaseShader, "uTexelSize"),
         1.0f / float(m_screenW), 1.0f / float(m_screenH));
-    glUniform1i(glGetUniformLocation(m_bloomKawaseShader, "uIteration"), 0);
+    glUniform1i(CachedUniformLocation(m_bloomKawaseShader, "uIteration"), 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     const int passes = rs.getBloomPasses();
@@ -1157,9 +1367,9 @@ void RenderSystem::BloomPass()
         glClear(GL_COLOR_BUFFER_BIT);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, src);
-        glUniform2f(glGetUniformLocation(m_bloomKawaseShader, "uTexelSize"),
+        glUniform2f(CachedUniformLocation(m_bloomKawaseShader, "uTexelSize"),
             1.0f / float(bW), 1.0f / float(bH));
-        glUniform1i(glGetUniformLocation(m_bloomKawaseShader, "uIteration"), i);
+        glUniform1i(CachedUniformLocation(m_bloomKawaseShader, "uIteration"), i);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         if (dstFBO == m_bloomPongFBO) { src = m_bloomPongTex; dstFBO = m_bloomPingFBO; }
@@ -1170,9 +1380,9 @@ void RenderSystem::BloomPass()
         glViewport(0, 0, bW, bH);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, m_bloomPongTex);
-        glUniform2f(glGetUniformLocation(m_bloomKawaseShader, "uTexelSize"),
+        glUniform2f(CachedUniformLocation(m_bloomKawaseShader, "uTexelSize"),
             1.0f / float(bW), 1.0f / float(bH));
-        glUniform1i(glGetUniformLocation(m_bloomKawaseShader, "uIteration"), 0);
+        glUniform1i(CachedUniformLocation(m_bloomKawaseShader, "uIteration"), 0);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
 
@@ -1205,12 +1415,12 @@ void RenderSystem::FXAAPass(GLuint targetFBO, int targetW, int targetH)
     glUseProgram(m_fxaaShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_ldrTex);
-    glUniform1i(glGetUniformLocation(m_fxaaShader, "uLDRBuffer"), 0);
-    glUniform2f(glGetUniformLocation(m_fxaaShader, "uTexelSize"),
+    glUniform1i(CachedUniformLocation(m_fxaaShader, "uLDRBuffer"), 0);
+    glUniform2f(CachedUniformLocation(m_fxaaShader, "uTexelSize"),
         1.0f / float(m_screenW), 1.0f / float(m_screenH));
-    glUniform1f(glGetUniformLocation(m_fxaaShader, "uSubpix"), rs.getFXAASubpix());
-    glUniform1f(glGetUniformLocation(m_fxaaShader, "uEdgeThreshold"), rs.getFXAAEdgeThreshold());
-    glUniform1f(glGetUniformLocation(m_fxaaShader, "uEdgeThresholdMin"), rs.getFXAAEdgeThresholdMin());
+    glUniform1f(CachedUniformLocation(m_fxaaShader, "uSubpix"), rs.getFXAASubpix());
+    glUniform1f(CachedUniformLocation(m_fxaaShader, "uEdgeThreshold"), rs.getFXAAEdgeThreshold());
+    glUniform1f(CachedUniformLocation(m_fxaaShader, "uEdgeThresholdMin"), rs.getFXAAEdgeThresholdMin());
 
     glBindVertexArray(m_quadVAO);
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -1257,8 +1467,8 @@ void RenderSystem::CopyPass(GLuint sourceTex, GLuint targetFBO, int targetW, int
     glUseProgram(m_copyShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, sourceTex);
-    glUniform1i(glGetUniformLocation(m_copyShader, "uTex"), 0);
-    glUniform1i(glGetUniformLocation(m_copyShader, "uNearest"), nearest ? 1 : 0);
+    glUniform1i(CachedUniformLocation(m_copyShader, "uTex"), 0);
+    glUniform1i(CachedUniformLocation(m_copyShader, "uNearest"), nearest ? 1 : 0);
 
     glBindVertexArray(m_quadVAO);
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -1288,11 +1498,11 @@ void RenderSystem::FSRPass(GLuint inputTex)
     glUseProgram(m_fsrEasuShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, inputTex);
-    glUniform1i(glGetUniformLocation(m_fsrEasuShader, "uInput"), 0);
-    glUniform4uiv(glGetUniformLocation(m_fsrEasuShader, "uCon0"), 1, con0);
-    glUniform4uiv(glGetUniformLocation(m_fsrEasuShader, "uCon1"), 1, con1);
-    glUniform4uiv(glGetUniformLocation(m_fsrEasuShader, "uCon2"), 1, con2);
-    glUniform4uiv(glGetUniformLocation(m_fsrEasuShader, "uCon3"), 1, con3);
+    glUniform1i(CachedUniformLocation(m_fsrEasuShader, "uInput"), 0);
+    glUniform4uiv(CachedUniformLocation(m_fsrEasuShader, "uCon0"), 1, con0);
+    glUniform4uiv(CachedUniformLocation(m_fsrEasuShader, "uCon1"), 1, con1);
+    glUniform4uiv(CachedUniformLocation(m_fsrEasuShader, "uCon2"), 1, con2);
+    glUniform4uiv(CachedUniformLocation(m_fsrEasuShader, "uCon3"), 1, con3);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     // RCAS. The SDK's sharpness is in stops of reduction (0 = maximum); the setting is 0..1 with 1 = maximum, mapped
@@ -1305,8 +1515,8 @@ void RenderSystem::FSRPass(GLuint inputTex)
     glUseProgram(m_fsrRcasShader);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_upscaleOutTex);
-    glUniform1i(glGetUniformLocation(m_fsrRcasShader, "uInput"), 0);
-    glUniform4uiv(glGetUniformLocation(m_fsrRcasShader, "uCon"), 1, rcasCon);
+    glUniform1i(CachedUniformLocation(m_fsrRcasShader, "uInput"), 0);
+    glUniform4uiv(CachedUniformLocation(m_fsrRcasShader, "uCon"), 1, rcasCon);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     glBindVertexArray(0);

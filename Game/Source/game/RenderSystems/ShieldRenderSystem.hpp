@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <algorithm>
 
@@ -105,6 +105,7 @@ public:
                 const float t = std::clamp(shield->fadeOut / duration, 0.0f, 1.0f);
                 if (t >= 1.0f)
                 {
+                    RecycleGlowMesh(entityManager, shieldEntity, GlowKind::Shield);
                     entityManager.DestroyEntity(shieldEntity);
                     continue;
                 }

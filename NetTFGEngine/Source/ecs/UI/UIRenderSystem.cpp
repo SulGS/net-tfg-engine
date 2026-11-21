@@ -6,66 +6,44 @@
 #include "Utils/AssetManager.hpp"
 #include "Utils/Utf8.hpp"
 
-const char* uiVertexShader = R"(
+// The whole UI is drawn through ONE program from one dynamic vertex buffer: solid quads, images and text glyphs are
+// all quads with a colour and a mode, appended in painter's order and drawn together until the texture or the clip
+// rectangle changes (UIRenderSystem::Flush). It used to be a draw (and a glBufferSubData and several
+// glGetUniformLocation) per glyph and per quad: hundreds to thousands of draws in the settings menu.
+const char* uiBatchVertexShader = R"(
 #version 330 core
 layout (location = 0) in vec2 aPos;
 layout (location = 1) in vec2 aTexCoord;
+layout (location = 2) in vec4 aColor;
+layout (location = 3) in float aMode;   // 0 = solid colour, 1 = RGBA image, 2 = glyph (coverage in R)
 
 uniform mat4 uProjection;
-uniform mat4 uModel;
-uniform vec4 uUVRect; // sub-rectangle of the texture shown: xy = offset, zw = size (UIImage::uvRect)
 
 out vec2 TexCoord;
+out vec4 Color;
+flat out int Mode;
 
 void main() {
-    gl_Position = uProjection * uModel * vec4(aPos, 0.0, 1.0);
-    TexCoord = uUVRect.xy + aTexCoord * uUVRect.zw;
+    gl_Position = uProjection * vec4(aPos, 0.0, 1.0);
+    TexCoord = aTexCoord;
+    Color = aColor;
+    Mode = int(aMode + 0.5);
 }
 )";
 
-const char* uiFragmentShader = R"(
+const char* uiBatchFragmentShader = R"(
 #version 330 core
 in vec2 TexCoord;
+in vec4 Color;
+flat in int Mode;
 out vec4 FragColor;
 
-uniform vec4 uColor;
 uniform sampler2D uTexture;
-uniform bool uUseTexture;
 
 void main() {
-    if (uUseTexture) {
-        FragColor = texture(uTexture, TexCoord) * uColor;
-    } else {
-        FragColor = uColor;
-    }
-}
-)";
-
-const char* textVertexShader = R"(
-#version 330 core
-layout (location = 0) in vec4 vertex; // vec2 pos, vec2 tex
-
-out vec2 TexCoords;
-
-uniform mat4 uProjection;
-
-void main() {
-    gl_Position = uProjection * vec4(vertex.xy, 0.0, 1.0);
-    TexCoords = vertex.zw;
-}
-)";
-
-const char* textFragmentShader = R"(
-#version 330 core
-in vec2 TexCoords;
-out vec4 FragColor;
-
-uniform sampler2D text;
-uniform vec4 textColor;
-
-void main() {
-    vec4 sampled = vec4(1.0, 1.0, 1.0, texture(text, TexCoords).r);
-    FragColor = textColor * sampled;
+    if (Mode == 1)      FragColor = texture(uTexture, TexCoord) * Color;
+    else if (Mode == 2) FragColor = vec4(Color.rgb, Color.a * texture(uTexture, TexCoord).r);
+    else                FragColor = Color;
 }
 )";
 
@@ -82,18 +60,14 @@ UIRenderSystem::UIRenderSystem(int refWidth, int refHeight)
 {
     drawsFrame = true;
     InitializeShaders();
-    InitializeQuad();
-    InitializeTextRendering();
+    InitializeBatch();
     UpdateProjection();
 }
 
 UIRenderSystem::~UIRenderSystem() {
-    glDeleteVertexArrays(1, &quadVAO);
-    glDeleteBuffers(1, &quadVBO);
-    glDeleteVertexArrays(1, &textVAO);
-    glDeleteBuffers(1, &textVBO);
-    glDeleteProgram(shaderProgram);
-    glDeleteProgram(textShaderProgram);
+    glDeleteVertexArrays(1, &batchVAO);
+    glDeleteBuffers(1, &batchVBO);
+    glDeleteProgram(batchProgram);
 }
 
 bool UIRenderSystem::LoadFont(const std::string& fontName, const std::string& fontPath, unsigned int fontSize, bool quiet) {
@@ -111,9 +85,8 @@ void UIRenderSystem::Update(EntityManager& entityManager, std::vector<EventEntry
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    glUseProgram(shaderProgram);
-    glUniformMatrix4fv(glGetUniformLocation(shaderProgram, "uProjection"),
-        1, GL_FALSE, glm::value_ptr(projection));
+    batchTexture = 0;
+    batchVertices.clear();
 
     std::vector<std::tuple<Entity, UIElement*, int>> uiElements;
 
@@ -224,6 +197,7 @@ void UIRenderSystem::Update(EntityManager& entityManager, std::vector<EventEntry
         RenderUIDropdownList(element, dropdown);
     }
 
+    Flush();
     glUseProgram(0);
 
     if (depthTest) glEnable(GL_DEPTH_TEST);
@@ -254,55 +228,102 @@ void UIRenderSystem::OnMouseUp(float x, float y) {
 }
 
 void UIRenderSystem::InitializeShaders() {
-    shaderProgram = CreateShaderProgram();
+    batchProgram = CreateShaderProgram();
+    locBatchProjection = glGetUniformLocation(batchProgram, "uProjection");
+    locBatchTexture = glGetUniformLocation(batchProgram, "uTexture");
 }
 
-void UIRenderSystem::InitializeTextRendering() {
-    textShaderProgram = CreateTextShaderProgram();
+void UIRenderSystem::InitializeBatch() {
+    glGenVertexArrays(1, &batchVAO);
+    glGenBuffers(1, &batchVBO);
 
-    // Create VAO/VBO for dynamic text quads (each vertex contains vec2 pos + vec2 uv => vec4)
-    glGenVertexArrays(1, &textVAO);
-    glGenBuffers(1, &textVBO);
+    glBindVertexArray(batchVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, batchVBO);
+    batchCapacityVertices = 6 * 1024;
+    glBufferData(GL_ARRAY_BUFFER, batchCapacityVertices * kFloatsPerVertex * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
 
-    glBindVertexArray(textVAO);
-    glBindBuffer(GL_ARRAY_BUFFER, textVBO);
-    // Reserve space for a reasonable number of glyphs (e.g., 1024 quads)
-    glBufferData(GL_ARRAY_BUFFER, sizeof(float) * 4 * 6 * 1024, nullptr, GL_DYNAMIC_DRAW);
-
+    const GLsizei stride = kFloatsPerVertex * sizeof(float);
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, (void*)(2 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, (void*)(4 * sizeof(float)));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, stride, (void*)(8 * sizeof(float)));
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindVertexArray(0);
 }
 
-void UIRenderSystem::InitializeQuad() {
-    float vertices[] = {
-        // Pos      // Tex
-        0.0f, 1.0f, 0.0f, 0.0f,  // Changed from 0.0f, 1.0f
-        1.0f, 0.0f, 1.0f, 1.0f,  // Changed from 1.0f, 0.0f
-        0.0f, 0.0f, 0.0f, 1.0f,  // Changed from 0.0f, 0.0f
+void UIRenderSystem::PushQuad(const glm::vec2& p0, const glm::vec2& p1, const glm::vec2& uv0, const glm::vec2& uv1,
+    const glm::vec4& color, GLuint texture, float mode) {
+    // A different texture can't share the draw: send what is queued first. Solid quads fit any batch.
+    if (texture && batchTexture && texture != batchTexture) Flush();
+    if (texture) batchTexture = texture;
 
-        0.0f, 1.0f, 0.0f, 0.0f,  // Changed from 0.0f, 1.0f
-        1.0f, 1.0f, 1.0f, 0.0f,  // Changed from 1.0f, 1.0f
-        1.0f, 0.0f, 1.0f, 1.0f   // Changed from 1.0f, 0.0f
+    // Two triangles, (p0, uv0) = top-left corner, (p1, uv1) = bottom-right.
+    const float v[6][4] = {
+        { p0.x, p1.y, uv0.x, uv1.y }, { p1.x, p0.y, uv1.x, uv0.y }, { p0.x, p0.y, uv0.x, uv0.y },
+        { p0.x, p1.y, uv0.x, uv1.y }, { p1.x, p1.y, uv1.x, uv1.y }, { p1.x, p0.y, uv1.x, uv0.y },
     };
+    for (const auto& c : v)
+        batchVertices.insert(batchVertices.end(), { c[0], c[1], c[2], c[3], color.r, color.g, color.b, color.a, mode });
+}
 
-    glGenVertexArrays(1, &quadVAO);
-    glGenBuffers(1, &quadVBO);
+void UIRenderSystem::Flush() {
+    if (batchVertices.empty()) return;
+    const size_t count = batchVertices.size() / kFloatsPerVertex;
 
-    glBindVertexArray(quadVAO);
-    glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+    glUseProgram(batchProgram);
+    glUniformMatrix4fv(locBatchProjection, 1, GL_FALSE, glm::value_ptr(projection));
+    glUniform1i(locBatchTexture, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, batchTexture);
 
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
-
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-        (void*)(2 * sizeof(float)));
-
+    glBindVertexArray(batchVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, batchVBO);
+    if (count > batchCapacityVertices) batchCapacityVertices = std::max(count, batchCapacityVertices * 2);
+    // Orphaned every time: the previous batch may still be in flight.
+    glBufferData(GL_ARRAY_BUFFER, batchCapacityVertices * kFloatsPerVertex * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, batchVertices.size() * sizeof(float), batchVertices.data());
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(count));
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    batchVertices.clear();
+    batchTexture = 0;
+}
+
+UIRenderSystem::TextLine UIRenderSystem::LayoutText(const Font& font, const std::string& text, float scale) const {
+    TextLine line;
+    line.glyphs.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        const Character* ch = font.Get(Utf8::Next(text, i));
+        if (!ch) continue;
+        line.glyphs.push_back(ch);
+        line.width += (ch->advance >> 6) * scale;
+        line.maxBearingY = std::max(line.maxBearingY, static_cast<float>(ch->bearing.y));
+        line.top = std::max(line.top, ch->bearing.y * scale);
+        line.bottom = std::min(line.bottom, (ch->bearing.y - ch->size.y) * scale);
+    }
+    return line;
+}
+
+float UIRenderSystem::PushTextLine(const TextLine& line, float cursorX, float baselineY, float scale, const glm::vec4& color) {
+    for (const Character* ch : line.glyphs) {
+        if (ch->size.x > 0 && ch->size.y > 0) {
+            // FreeType baseline: bearing.y is the distance from the baseline UP to the glyph top.
+            const float xpos = cursorX + ch->bearing.x * scale;
+            const float ypos = baselineY - ch->bearing.y * scale;
+            PushQuad(glm::vec2(xpos, ypos), glm::vec2(xpos + ch->size.x * scale, ypos + ch->size.y * scale),
+                glm::vec2(ch->uv.x, ch->uv.y), glm::vec2(ch->uv.z, ch->uv.w), color, ch->textureID, 2.0f);
+        }
+        // Advance is in 1/64th of pixels.
+        cursorX += (ch->advance >> 6) * scale;
+    }
+    return cursorX;
 }
 
 void UIRenderSystem::UpdateProjection() {
@@ -323,114 +344,34 @@ void UIRenderSystem::RenderUIText(const UIElement* element, const UIText* text) 
 
     glm::vec2 pos = element->GetScreenPosition(refWidth, refHeight);
 
-    const std::string fontName = text->fontName;
-    if (!fontManager || !fontManager->HasFont(fontName)) {
+    const Font* font = fontManager ? fontManager->GetFont(text->fontName) : nullptr;
+    if (!font) {
         // Fallback: draw placeholder
         glm::vec4 color = text->color * glm::vec4(1.0f, 1.0f, 1.0f, element->opacity);
         RenderQuad(pos, element->size, color);
         return;
     }
 
-    // Calculate scale based on desired font size
-    // Most fonts are loaded at a specific size (e.g., 48px)
-    // We need to find the actual loaded size to scale correctly
-    const Character* refChar = fontManager->GetCharacter(fontName, U'H');
-    if (!refChar) {
-        refChar = fontManager->GetCharacter(fontName, U'A');
-    }
+    // Fonts are loaded at one size (e.g. 48 px): fontSize is the wanted height of a capital letter.
+    const float scale = text->fontSize / font->capHeight;
+    const TextLine line = LayoutText(*font, text->text, scale);
+    const glm::vec4 textColor = text->color * glm::vec4(1.0f, 1.0f, 1.0f, element->opacity);
 
-    float loadedFontSize = refChar ? static_cast<float>(refChar->size.y) : 48.0f;
-    float scale = text->fontSize / loadedFontSize;
-
-    glUseProgram(textShaderProgram);
-    glUniformMatrix4fv(glGetUniformLocation(textShaderProgram, "uProjection"),
-        1, GL_FALSE, glm::value_ptr(projection));
-    glm::vec4 textColor = text->color * glm::vec4(1.0f, 1.0f, 1.0f, element->opacity);
-    glUniform4fv(glGetUniformLocation(textShaderProgram, "textColor"),
-        1, glm::value_ptr(textColor));
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindVertexArray(textVAO);
-
-    // FreeType baseline: bearing.y is the distance from baseline to glyph top.
+    // Horizontal alignment inside the element's rectangle (LEFT starts at its left edge), the same as RenderTextInRect.
     float cursorX = pos.x;
-
-    // Horizontal alignment inside the element's rectangle (LEFT starts at its left edge). The width is measured the same way RenderTextInRect does, so both place text identically.
     if (text->align != UITextAlign::LEFT) {
-        const float textWidth = MeasureTextWidth(text->text, fontName, text->fontSize);
-        const float spare = element->size.x - textWidth;
+        const float spare = element->size.x - line.width;
         cursorX += (text->align == UITextAlign::CENTER) ? spare * 0.5f : spare;
     }
 
-    // Find the maximum bearing.y to establish a consistent baseline
-    float maxBearingY = 0.0f;
-    for (char32_t c : Utf8::Decode(text->text)) {
-        const Character* ch = fontManager->GetCharacter(fontName, c);
-        if (ch && ch->bearing.y > maxBearingY) {
-            maxBearingY = static_cast<float>(ch->bearing.y);
-        }
-    }
-
-    float baselineY = pos.y + (maxBearingY * scale);
-
-    // If element has a height, center the text vertically
+    // Consistent baseline from the tallest glyph; with a height, the text is centred vertically in it.
+    float baselineY = pos.y + line.maxBearingY * scale;
     if (element->size.y > 0.0f) {
-        float maxHeight = 0.0f;
-        float minY = 0.0f;
-        for (char32_t c : Utf8::Decode(text->text)) {
-            const Character* ch = fontManager->GetCharacter(fontName, c);
-            if (ch) {
-                float top = ch->bearing.y * scale;
-                float bottom = (ch->bearing.y - ch->size.y) * scale;
-                maxHeight = std::max(maxHeight, top);
-                minY = std::min(minY, bottom);
-            }
-        }
-        float totalTextHeight = maxHeight - minY;
-
-        float yOffset = (element->size.y - totalTextHeight) * 0.5f;
-        baselineY = pos.y + yOffset + maxHeight;
+        const float totalTextHeight = line.top - line.bottom;
+        baselineY = pos.y + (element->size.y - totalTextHeight) * 0.5f + line.top;
     }
 
-    // Render each character
-    for (char32_t c : Utf8::Decode(text->text)) {
-        const Character* ch = fontManager->GetCharacter(fontName, c);
-        if (!ch) continue;
-
-        // Calculate glyph position
-        // xpos: cursor + bearing offset
-        // ypos: baseline - bearing (FreeType's bearing.y is from baseline UP)
-        float xpos = cursorX + ch->bearing.x * scale;
-        float ypos = baselineY - ch->bearing.y * scale;
-
-        float w = ch->size.x * scale;
-        float h = ch->size.y * scale;
-
-        float vertices[6][4] = {
-            { xpos,     ypos + h,   0.0f, 1.0f },  // Bottom-left
-            { xpos + w, ypos,       1.0f, 0.0f },  // Top-right
-            { xpos,     ypos,       0.0f, 0.0f },  // Top-left
-
-            { xpos,     ypos + h,   0.0f, 1.0f },  // Bottom-left
-            { xpos + w, ypos + h,   1.0f, 1.0f },  // Bottom-right
-            { xpos + w, ypos,       1.0f, 0.0f }   // Top-right
-        };
-
-        glBindTexture(GL_TEXTURE_2D, ch->textureID);
-        glUniform1i(glGetUniformLocation(textShaderProgram, "text"), 0);
-
-        glBindBuffer(GL_ARRAY_BUFFER, textVBO);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
-        glDrawArrays(GL_TRIANGLES, 0, 6);
-
-        // Advance cursor (advance is in 1/64th of pixels)
-        cursorX += (ch->advance >> 6) * scale;
-    }
-
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glUseProgram(0);
+    PushTextLine(line, cursorX, baselineY, scale, textColor);
 }
 
 void UIRenderSystem::RenderUIButton(Entity entity, const UIElement* element, const UIButton* button) {
@@ -465,120 +406,30 @@ void UIRenderSystem::RenderUIButton(Entity entity, const UIElement* element, con
         return;
     }
 
-    const std::string fontName = button->fontName;
-    if (!fontManager || !fontManager->HasFont(fontName)) {
+    const Font* font = fontManager ? fontManager->GetFont(button->fontName) : nullptr;
+    if (!font) {
         return;
     }
 
-    const Character* refChar = fontManager->GetCharacter(fontName, U'H');
-    if (!refChar) refChar = fontManager->GetCharacter(fontName, U'A');
-    float loadedFontSize = refChar ? static_cast<float>(refChar->size.y) : 48.0f;
-    float scale = button->fontSize / loadedFontSize;
-
-    glUseProgram(textShaderProgram);
-    glUniformMatrix4fv(glGetUniformLocation(textShaderProgram, "uProjection"),
-        1, GL_FALSE, glm::value_ptr(projection));
-
-    glm::vec4 renderColor = button->textColor * glm::vec4(1.0f, 1.0f, 1.0f, element->opacity);
-
-    glUniform4fv(glGetUniformLocation(textShaderProgram, "textColor"),
-        1, glm::value_ptr(renderColor));
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindVertexArray(textVAO);
-
-    float maxBearingY = 0.0f;
-    for (char32_t c : Utf8::Decode(displayText)) {
-        const Character* ch = fontManager->GetCharacter(fontName, c);
-        if (ch && ch->bearing.y > maxBearingY) {
-            maxBearingY = static_cast<float>(ch->bearing.y);
-        }
-    }
-
-    float textWidth = 0.0f;
-    for (char32_t c : Utf8::Decode(displayText)) {
-        const Character* ch = fontManager->GetCharacter(fontName, c);
-        if (ch) {
-            textWidth += (ch->advance >> 6) * scale;
-        }
-    }
+    const float scale = button->fontSize / font->capHeight;
+    const TextLine line = LayoutText(*font, displayText, scale);
+    const glm::vec4 renderColor = button->textColor * glm::vec4(1.0f, 1.0f, 1.0f, element->opacity);
 
     // Center text horizontally and vertically in the text area
-    float baselineY = textPos.y + (textAreaSize.y + maxBearingY * scale) * 0.5f;
-    float cursorX = textPos.x + (textAreaSize.x - textWidth) * 0.5f;
-
-    for (char32_t c : Utf8::Decode(displayText)) {
-        const Character* ch = fontManager->GetCharacter(fontName, c);
-        if (!ch) continue;
-
-        float xpos = cursorX + ch->bearing.x * scale;
-        float ypos = baselineY - ch->bearing.y * scale;
-        float w = ch->size.x * scale;
-        float h = ch->size.y * scale;
-
-        float vertices[6][4] = {
-            { xpos,     ypos + h,   0.0f, 1.0f },
-            { xpos + w, ypos,       1.0f, 0.0f },
-            { xpos,     ypos,       0.0f, 0.0f },
-            { xpos,     ypos + h,   0.0f, 1.0f },
-            { xpos + w, ypos + h,   1.0f, 1.0f },
-            { xpos + w, ypos,       1.0f, 0.0f }
-        };
-
-        glBindTexture(GL_TEXTURE_2D, ch->textureID);
-        glUniform1i(glGetUniformLocation(textShaderProgram, "text"), 0);
-
-        glBindBuffer(GL_ARRAY_BUFFER, textVBO);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
-        glDrawArrays(GL_TRIANGLES, 0, 6);
-
-        cursorX += (ch->advance >> 6) * scale;
-    }
-
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glUseProgram(0);
+    const float baselineY = textPos.y + (textAreaSize.y + line.maxBearingY * scale) * 0.5f;
+    const float cursorX = textPos.x + (textAreaSize.x - line.width) * 0.5f;
+    PushTextLine(line, cursorX, baselineY, scale, renderColor);
 }
 
 void UIRenderSystem::RenderQuad(const glm::vec2& position, const glm::vec2& size,
     const glm::vec4& color, GLuint textureID,
     const glm::vec4& uvRect) {
-
-    glUseProgram(shaderProgram);
-    glUniformMatrix4fv(glGetUniformLocation(shaderProgram, "uProjection"),
-        1, GL_FALSE, glm::value_ptr(projection));
-    glUniformMatrix4fv(glGetUniformLocation(shaderProgram, "uModel"),
-        1, GL_FALSE, glm::value_ptr(
-            glm::translate(glm::mat4(1.0f), glm::vec3(position, 0.0f)) *
-            glm::scale(glm::mat4(1.0f), glm::vec3(size, 1.0f))
-        ));
-    glUniform4fv(glGetUniformLocation(shaderProgram, "uColor"), 1, glm::value_ptr(color));
-    glUniform4fv(glGetUniformLocation(shaderProgram, "uUVRect"), 1, glm::value_ptr(uvRect));
-
-    if (textureID) {
-        glUniform1i(glGetUniformLocation(shaderProgram, "uUseTexture"), 1);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, textureID);
-        glUniform1i(glGetUniformLocation(shaderProgram, "uTexture"), 0);
-
-        GLint width, height;
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
-    }
-    else {
-        glUniform1i(glGetUniformLocation(shaderProgram, "uUseTexture"), 0);
-    }
-
-    glBindVertexArray(quadVAO);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    glBindVertexArray(0);
-
-    if (textureID) {
-        glBindTexture(GL_TEXTURE_2D, 0);
-    }
+    // uvRect: xy = offset, zw = size of the texture's part shown (UIImage::uvRect); the quad's top edge shows v = y + w
+    // (images are uploaded bottom row first).
+    const glm::vec2 uv0(uvRect.x, uvRect.y + uvRect.w);
+    const glm::vec2 uv1(uvRect.x + uvRect.z, uvRect.y);
+    PushQuad(position, position + size, uv0, uv1, color, textureID, textureID ? 1.0f : 0.0f);
 }
-
 
 void UIRenderSystem::RenderUITextField(const UIElement* element, const UITextField* textField) {
     glm::vec2 pos = element->GetScreenPosition(refWidth, refHeight);
@@ -617,36 +468,21 @@ void UIRenderSystem::RenderUITextField(const UIElement* element, const UITextFie
         return;
     }
 
-    const std::string fontName = textField->fontName;
-    if (!fontManager || !fontManager->HasFont(fontName)) {
+    const Font* font = fontManager ? fontManager->GetFont(textField->fontName) : nullptr;
+    if (!font) {
         return;
     }
 
-    const Character* refChar = fontManager->GetCharacter(fontName, U'H');
-    if (!refChar) refChar = fontManager->GetCharacter(fontName, U'A');
-    float loadedFontSize = refChar ? static_cast<float>(refChar->size.y) : 48.0f;
-    float scale = textField->fontSize / loadedFontSize;
-
-    glUseProgram(textShaderProgram);
-    glUniformMatrix4fv(glGetUniformLocation(textShaderProgram, "uProjection"),
-        1, GL_FALSE, glm::value_ptr(projection));
+    const float scale = textField->fontSize / font->capHeight;
 
     glm::vec4 renderColor = showPlaceholder ?
         textField->placeholderColor : textField->textColor;
     renderColor *= glm::vec4(1.0f, 1.0f, 1.0f, element->opacity);
 
-    glUniform4fv(glGetUniformLocation(textShaderProgram, "textColor"),
-        1, glm::value_ptr(renderColor));
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindVertexArray(textVAO);
-
     float maxBearingY = 0.0f;
-    for (char32_t c : Utf8::Decode(displayText)) {
-        const Character* ch = fontManager->GetCharacter(fontName, c);
-        if (ch && ch->bearing.y > maxBearingY) {
-            maxBearingY = static_cast<float>(ch->bearing.y);
-        }
+    for (size_t i = 0; i < displayText.length();) {
+        const Character* ch = font->Get(Utf8::Next(displayText, i));
+        if (ch && ch->bearing.y > maxBearingY) maxBearingY = static_cast<float>(ch->bearing.y);
     }
 
     // Center text vertically in the text area
@@ -659,61 +495,33 @@ void UIRenderSystem::RenderUITextField(const UIElement* element, const UITextFie
 
         float selStartX = textPos.x;
         for (size_t i = 0; i < selStart && i < displayText.length();) {
-            const Character* ch = fontManager->GetCharacter(fontName, Utf8::Next(displayText, i));
-            if (ch) {
-                selStartX += (ch->advance >> 6) * scale;
-            }
+            const Character* ch = font->Get(Utf8::Next(displayText, i));
+            if (ch) selStartX += (ch->advance >> 6) * scale;
         }
 
         float selWidth = 0.0f;
         for (size_t i = selStart; i < selEnd && i < displayText.length();) {
-            const Character* ch = fontManager->GetCharacter(fontName, Utf8::Next(displayText, i));
-            if (ch) {
-                selWidth += (ch->advance >> 6) * scale;
-            }
+            const Character* ch = font->Get(Utf8::Next(displayText, i));
+            if (ch) selWidth += (ch->advance >> 6) * scale;
         }
 
-        glUseProgram(shaderProgram);
-        glUniformMatrix4fv(glGetUniformLocation(shaderProgram, "uProjection"),
-            1, GL_FALSE, glm::value_ptr(projection));
         RenderQuad(glm::vec2(selStartX, textPos.y),
             glm::vec2(selWidth, textAreaSize.y),
             textField->selectionColor);
-
-        // Switch back to text shader
-        glUseProgram(textShaderProgram);
-        glUniformMatrix4fv(glGetUniformLocation(textShaderProgram, "uProjection"),
-            1, GL_FALSE, glm::value_ptr(projection));
-        glUniform4fv(glGetUniformLocation(textShaderProgram, "textColor"),
-            1, glm::value_ptr(renderColor));
     }
 
     float cursorRenderX = textPos.x;
     // Walked by bytes, like cursorPosition: i ends up just past the glyph being drawn.
     for (size_t i = 0; i < displayText.length();) {
-        const Character* ch = fontManager->GetCharacter(fontName, Utf8::Next(displayText, i));
+        const Character* ch = font->Get(Utf8::Next(displayText, i));
         if (!ch) continue;
 
-        float xpos = cursorX + ch->bearing.x * scale;
-        float ypos = baselineY - ch->bearing.y * scale;
-        float w = ch->size.x * scale;
-        float h = ch->size.y * scale;
-
-        float vertices[6][4] = {
-            { xpos,     ypos + h,   0.0f, 1.0f },
-            { xpos + w, ypos,       1.0f, 0.0f },
-            { xpos,     ypos,       0.0f, 0.0f },
-            { xpos,     ypos + h,   0.0f, 1.0f },
-            { xpos + w, ypos + h,   1.0f, 1.0f },
-            { xpos + w, ypos,       1.0f, 0.0f }
-        };
-
-        glBindTexture(GL_TEXTURE_2D, ch->textureID);
-        glUniform1i(glGetUniformLocation(textShaderProgram, "text"), 0);
-
-        glBindBuffer(GL_ARRAY_BUFFER, textVBO);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
-        glDrawArrays(GL_TRIANGLES, 0, 6);
+        if (ch->size.x > 0 && ch->size.y > 0) {
+            const float xpos = cursorX + ch->bearing.x * scale;
+            const float ypos = baselineY - ch->bearing.y * scale;
+            PushQuad(glm::vec2(xpos, ypos), glm::vec2(xpos + ch->size.x * scale, ypos + ch->size.y * scale),
+                glm::vec2(ch->uv.x, ch->uv.y), glm::vec2(ch->uv.z, ch->uv.w), renderColor, ch->textureID, 2.0f);
+        }
 
         // Track cursor position for rendering cursor
         if (!showPlaceholder && i == textField->cursorPosition) {
@@ -731,10 +539,6 @@ void UIRenderSystem::RenderUITextField(const UIElement* element, const UITextFie
     }
 
     if (!showPlaceholder && textField->state == TextFieldState::FOCUSED && textField->cursorVisible) {
-        glUseProgram(shaderProgram);
-        glUniformMatrix4fv(glGetUniformLocation(shaderProgram, "uProjection"),
-            1, GL_FALSE, glm::value_ptr(projection));
-
         float cursorWidth = 2.0f;
         float cursorHeight = textField->fontSize;
         glm::vec4 cursorColor = textField->textColor;
@@ -743,11 +547,6 @@ void UIRenderSystem::RenderUITextField(const UIElement* element, const UITextFie
             glm::vec2(cursorWidth, cursorHeight),
             cursorColor);
     }
-
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glUseProgram(0);
 }
 
 void UIRenderSystem::UpdateButton(Entity entity, UIElement* element, UIButton* button) {
@@ -773,6 +572,7 @@ void UIRenderSystem::RenderScrollBar(const UIElement* element, const UIScrollVie
 }
 
 void UIRenderSystem::BeginClip(const glm::vec4& refRect) {
+    Flush();   // what is queued was meant for the previous clip state
     // Reference space -> the current viewport (the projection stretches reference space over it), GL's y going up.
     GLint vp[4];
     glGetIntegerv(GL_VIEWPORT, vp);
@@ -789,6 +589,7 @@ void UIRenderSystem::BeginClip(const glm::vec4& refRect) {
 }
 
 void UIRenderSystem::EndClip() {
+    Flush();
     glDisable(GL_SCISSOR_TEST);
 }
 
@@ -830,28 +631,15 @@ void UIRenderSystem::RenderTriangle(const glm::vec2& center, float width, float 
 }
 
 float UIRenderSystem::GetFontScale(const std::string& fontName, float fontSize) {
-    if (!fontManager) return 1.0f;
-
-    const Character* refChar = fontManager->GetCharacter(fontName, U'H');
-    if (!refChar) refChar = fontManager->GetCharacter(fontName, U'A');
-
-    float loadedFontSize = refChar ? static_cast<float>(refChar->size.y) : 48.0f;
-    if (loadedFontSize <= 0.0f) loadedFontSize = 48.0f;
-
-    return fontSize / loadedFontSize;
+    const Font* font = fontManager ? fontManager->GetFont(fontName) : nullptr;
+    return fontSize / (font ? font->capHeight : 48.0f);
 }
 
 float UIRenderSystem::MeasureTextWidth(const std::string& text, const std::string& fontName,
     float fontSize) {
-    if (!fontManager || !fontManager->HasFont(fontName) || text.empty()) return 0.0f;
-
-    float scale = GetFontScale(fontName, fontSize);
-    float width = 0.0f;
-    for (char32_t c : Utf8::Decode(text)) {
-        const Character* ch = fontManager->GetCharacter(fontName, c);
-        if (ch) width += (ch->advance >> 6) * scale;
-    }
-    return width;
+    const Font* font = fontManager ? fontManager->GetFont(fontName) : nullptr;
+    if (!font || text.empty()) return 0.0f;
+    return LayoutText(*font, text, fontSize / font->capHeight).width;
 }
 
 std::string UIRenderSystem::TruncateTextToWidth(const std::string& text, const std::string& fontName,
@@ -865,11 +653,13 @@ std::string UIRenderSystem::TruncateTextToWidth(const std::string& text, const s
     float budget = maxWidth - ellipsisWidth;
     if (budget <= 0.0f) return ellipsis;
 
+    const Font* font = fontManager->GetFont(fontName);
+    if (!font) return text;
     std::string result;
     float width = 0.0f;
     for (size_t i = 0; i < text.size();) {
         const size_t start = i;
-        const Character* ch = fontManager->GetCharacter(fontName, Utf8::Next(text, i));
+        const Character* ch = font->Get(Utf8::Next(text, i));
         if (!ch) continue;
         float advance = (ch->advance >> 6) * scale;
         if (width + advance > budget) break;
@@ -883,71 +673,23 @@ void UIRenderSystem::RenderTextInRect(const std::string& text, const glm::vec2& 
     const glm::vec2& rectSize, const std::string& fontName, float fontSize,
     const glm::vec4& color, UITextAlign align) {
     if (text.empty()) return;
-    if (!fontManager || !fontManager->HasFont(fontName)) return;
+    const Font* font = fontManager ? fontManager->GetFont(fontName) : nullptr;
+    if (!font) return;
 
-    float scale = GetFontScale(fontName, fontSize);
+    const float scale = fontSize / font->capHeight;
+    const TextLine line = LayoutText(*font, text, scale);
 
-    glUseProgram(textShaderProgram);
-    glUniformMatrix4fv(glGetUniformLocation(textShaderProgram, "uProjection"),
-        1, GL_FALSE, glm::value_ptr(projection));
-    glUniform4fv(glGetUniformLocation(textShaderProgram, "textColor"),
-        1, glm::value_ptr(color));
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindVertexArray(textVAO);
-
-    // Baseline: use the tallest glyph so every string sits consistently
-    float maxBearingY = 0.0f;
-    for (char32_t c : Utf8::Decode(text)) {
-        const Character* ch = fontManager->GetCharacter(fontName, c);
-        if (ch && ch->bearing.y > maxBearingY) {
-            maxBearingY = static_cast<float>(ch->bearing.y);
-        }
-    }
-
-    float textWidth = MeasureTextWidth(text, fontName, fontSize);
     float cursorX = rectPos.x;
     if (align == UITextAlign::CENTER) {
-        cursorX += (rectSize.x - textWidth) * 0.5f;
+        cursorX += (rectSize.x - line.width) * 0.5f;
     }
     else if (align == UITextAlign::RIGHT) {
-        cursorX += (rectSize.x - textWidth);
+        cursorX += (rectSize.x - line.width);
     }
 
-    float baselineY = rectPos.y + (rectSize.y + maxBearingY * scale) * 0.5f;
-
-    for (char32_t c : Utf8::Decode(text)) {
-        const Character* ch = fontManager->GetCharacter(fontName, c);
-        if (!ch) continue;
-
-        float xpos = cursorX + ch->bearing.x * scale;
-        float ypos = baselineY - ch->bearing.y * scale;
-        float w = ch->size.x * scale;
-        float h = ch->size.y * scale;
-
-        float vertices[6][4] = {
-            { xpos,     ypos + h,   0.0f, 1.0f },
-            { xpos + w, ypos,       1.0f, 0.0f },
-            { xpos,     ypos,       0.0f, 0.0f },
-            { xpos,     ypos + h,   0.0f, 1.0f },
-            { xpos + w, ypos + h,   1.0f, 1.0f },
-            { xpos + w, ypos,       1.0f, 0.0f }
-        };
-
-        glBindTexture(GL_TEXTURE_2D, ch->textureID);
-        glUniform1i(glGetUniformLocation(textShaderProgram, "text"), 0);
-
-        glBindBuffer(GL_ARRAY_BUFFER, textVBO);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
-        glDrawArrays(GL_TRIANGLES, 0, 6);
-
-        cursorX += (ch->advance >> 6) * scale;
-    }
-
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glUseProgram(0);
+    // Baseline: use the tallest glyph so every string sits consistently
+    const float baselineY = rectPos.y + (rectSize.y + line.maxBearingY * scale) * 0.5f;
+    PushTextLine(line, cursorX, baselineY, scale, color);
 }
 
 // Slider
@@ -1083,32 +825,9 @@ GLuint UIRenderSystem::CompileShader(const char* source, GLenum type) {
     return shader;
 }
 
-GLuint UIRenderSystem::CreateTextShaderProgram() {
-    GLuint vertexShader = CompileShader(textVertexShader, GL_VERTEX_SHADER);
-    GLuint fragmentShader = CompileShader(textFragmentShader, GL_FRAGMENT_SHADER);
-
-    GLuint program = glCreateProgram();
-    glAttachShader(program, vertexShader);
-    glAttachShader(program, fragmentShader);
-    glLinkProgram(program);
-
-    GLint success;
-    glGetProgramiv(program, GL_LINK_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetProgramInfoLog(program, 512, nullptr, infoLog);
-        Debug::Info("UISystem") << "Text shader linking failed: " << infoLog << "\n";
-    }
-
-    glDeleteShader(vertexShader);
-    glDeleteShader(fragmentShader);
-
-    return program;
-}
-
 GLuint UIRenderSystem::CreateShaderProgram() {
-    GLuint vertexShader = CompileShader(uiVertexShader, GL_VERTEX_SHADER);
-    GLuint fragmentShader = CompileShader(uiFragmentShader, GL_FRAGMENT_SHADER);
+    GLuint vertexShader = CompileShader(uiBatchVertexShader, GL_VERTEX_SHADER);
+    GLuint fragmentShader = CompileShader(uiBatchFragmentShader, GL_FRAGMENT_SHADER);
 
     GLuint program = glCreateProgram();
     glAttachShader(program, vertexShader);

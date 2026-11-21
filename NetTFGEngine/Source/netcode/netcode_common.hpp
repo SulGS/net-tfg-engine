@@ -277,6 +277,18 @@ constexpr uint8_t PACKET_MATCH_ABORTED = 13;
 // connected player's ready (or for a cap, see Server::READY_WAIT_CAP), so slow loaders don't join a match already running.
 constexpr uint8_t PACKET_CLIENT_READY = 14;
 
+// Inputs travel UNRELIABLE with redundancy (protocol of game version 0.3.0). Reliable, a lost packet held back
+// everything behind it until its retransmission (an extra round trip of head-of-line blocking), and the server relayed
+// every input as its own message to every peer (12 players x 11 x 30 Hz ~ 4,000 messages/s).
+//   PACKET_INPUT_BUNDLE (client -> server, every tick): the last INPUT_REDUNDANCY local inputs, each with its frame.
+//     A lost packet's inputs arrive in the next ones; the server drops frames it already has.
+//   PACKET_INPUT_RELAY (server -> every client, once per tick): the last RELAY_REDUNDANCY inputs of every player,
+//     serialized once for all peers; each client skips its own player's.
+constexpr uint8_t PACKET_INPUT_BUNDLE = 15;
+constexpr uint8_t PACKET_INPUT_RELAY = 16;
+constexpr int INPUT_REDUNDANCY = 8;
+constexpr int RELAY_REDUNDANCY = 4;
+
 struct ClientHelloPacket {
     uint8_t type;
     char clientId[64];

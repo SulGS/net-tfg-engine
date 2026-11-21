@@ -92,6 +92,7 @@ GENERATED += $(OBJDIR)/RenderSystem_Init.o
 GENERATED += $(OBJDIR)/RenderSystem_Passes.o
 GENERATED += $(OBJDIR)/RenderSystem_Shaders.o
 GENERATED += $(OBJDIR)/ShaderLoader.o
+GENERATED += $(OBJDIR)/StbVorbis.o
 GENERATED += $(OBJDIR)/UIRenderSystem.o
 GENERATED += $(OBJDIR)/UIUpdateSystem.o
 OBJECTS += $(OBJDIR)/FontManager.o
@@ -106,6 +107,7 @@ OBJECTS += $(OBJDIR)/RenderSystem_Init.o
 OBJECTS += $(OBJDIR)/RenderSystem_Passes.o
 OBJECTS += $(OBJDIR)/RenderSystem_Shaders.o
 OBJECTS += $(OBJDIR)/ShaderLoader.o
+OBJECTS += $(OBJDIR)/StbVorbis.o
 OBJECTS += $(OBJDIR)/UIRenderSystem.o
 OBJECTS += $(OBJDIR)/UIUpdateSystem.o
 
@@ -202,6 +204,9 @@ $(OBJDIR)/RenderSystem_Shaders.o: Source/OpenGL/Render\ pipeline/RenderSystem_Sh
 	@echo "$(notdir $<)"
 	$(SILENT) $(CXX) $(ALL_CXXFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
 $(OBJDIR)/ShaderLoader.o: Source/OpenGL/ShaderLoader.cpp
+	@echo "$(notdir $<)"
+	$(SILENT) $(CXX) $(ALL_CXXFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
+$(OBJDIR)/StbVorbis.o: Source/OpenAL/StbVorbis.cpp
 	@echo "$(notdir $<)"
 	$(SILENT) $(CXX) $(ALL_CXXFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
 $(OBJDIR)/FontManager.o: Source/Utils/FontManager.cpp

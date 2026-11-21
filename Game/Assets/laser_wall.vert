@@ -6,7 +6,9 @@
 
 layout(location = 0) in vec3 aPos;
 
-uniform mat4 uModel;
+// Model matrix and the beam's power/warning/tension/flash/seed: per instance when the beams are batched, uniforms
+// otherwise (engine/instancing.glsl).
+#include "engine/instancing.glsl"
 uniform mat4 uView;
 uniform mat4 uProjection;
 
@@ -15,14 +17,19 @@ out vec3  vAxisW;    // beam axis (unit, world space)
 out vec3  vRadialW;  // axis -> surface direction (world space, not normalised)
 out float vAlong;    // world-space distance from the beam centre along the axis
 out float vEnd;      // -1..1 along the beam, model space (0 = middle, +-1 = an end)
+flat out vec4 vBeamParams0;
+flat out vec4 vBeamParams1;
 
 void main()
 {
-    vec4 worldPos = uModel * vec4(aPos, 1.0);
+    mat4 model    = INSTANCE_MODEL;
+    vBeamParams0  = INSTANCE_PARAMS0;
+    vBeamParams1  = INSTANCE_PARAMS1;
+    vec4 worldPos = model * vec4(aPos, 1.0);
     vWorldPos     = worldPos.xyz;
 
     // Strip scale per column (same reasoning as the default vertex shader in DefaultShader.hpp) to get a pure rotation.
-    mat3 modelMat = mat3(uModel);
+    mat3 modelMat = mat3(model);
     mat3 rotOnly  = mat3(
         modelMat[0] / length(modelMat[0]),
         modelMat[1] / length(modelMat[1]),

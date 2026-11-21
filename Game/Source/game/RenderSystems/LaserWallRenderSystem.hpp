@@ -99,15 +99,19 @@ class LaserWallRenderSystem : public ISystem
         UpdateWallLights(lights, vis);
         if (!mesh->enabled || !mesh->mesh) return;
 
-        if (Material* mat = mesh->mesh->getMaterial())
-        {
-            mat->setFloat("uTime", time);
-            mat->setFloat("uIntensity", vis->power);
-            mat->setFloat("uWarning", vis->warning);
-            mat->setFloat("uWarnTension", std::min(vis->warnTime / WARNING_RAMP_TIME, 1.0f));
-            mat->setFloat("uFlash", vis->flash);
+        // Per beam: all the beams share one Material and are drawn in one instanced call, so their state travels with
+        // the mesh (laser_wall.vert reads it as INSTANCE_PARAMS0; .x of params1 is the seed, set at creation).
+        mesh->instanceParams[0] = glm::vec4(vis->power, vis->warning,
+            std::min(vis->warnTime / WARNING_RAMP_TIME, 1.0f), vis->flash);
+
+        // uTime is shared: once per frame, on the first beam drawn.
+        if (!timePushed) {
+            if (Material* mat = mesh->mesh->getMaterial()) mat->setFloat("uTime", time);
+            timePushed = true;
         }
     }
+
+    bool timePushed = false;
 
 public:
     void Update(
@@ -121,6 +125,7 @@ public:
         const int y_size = 5;
 
         time += deltaTime;
+        timePushed = false;
 
         // Build active tile set
         std::unordered_set<int> activeTileIds;

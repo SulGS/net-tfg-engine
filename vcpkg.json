@@ -22,6 +22,7 @@
         },
         "opengl",
         "soil2",
+        "stb",
         "tinygltf",
         "zstd"
       ]

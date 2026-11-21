@@ -1,4 +1,5 @@
 #include "ShaderLoader.hpp"
+#include "ProgramBinaryCache.hpp"
 
 void ShaderLoader::registerBuiltIn(const std::string& key, const char* source)
 {
@@ -64,21 +65,23 @@ bool ShaderLoader::fetchSource(const std::string& key, std::string& code, bool& 
 GLuint ShaderLoader::createProgram(const std::string& vertexAssetKey,
     const std::string& fragmentAssetKey)
 {
-    return acquireProgram(vertexAssetKey, fragmentAssetKey, "", "");
+    return acquireProgram(vertexAssetKey, fragmentAssetKey, "", "", false);
 }
 
 GLuint ShaderLoader::createVariantProgram(const std::string& vertexAssetKey,
     const std::string& fragmentAssetKey,
     const std::string& define,
-    const std::string& preamble)
+    const std::string& preamble,
+    bool vertexStage)
 {
-    return acquireProgram(vertexAssetKey, fragmentAssetKey, define, preamble);
+    return acquireProgram(vertexAssetKey, fragmentAssetKey, define, preamble, vertexStage);
 }
 
 GLuint ShaderLoader::acquireProgram(const std::string& vertexAssetKey,
     const std::string& fragmentAssetKey,
     const std::string& define,
-    const std::string& preamble)
+    const std::string& preamble,
+    bool vertexStage)
 {
     const std::string displayFrag = variantKey(fragmentAssetKey, define);
     CacheKey key{ vertexAssetKey, displayFrag };
@@ -121,8 +124,9 @@ GLuint ShaderLoader::acquireProgram(const std::string& vertexAssetKey,
     }
 
     if (!define.empty()) {
+        std::string& stageCode = vertexStage ? vertCode : fragCode;
         // Shader doesn't implement this variant: not an error, the caller falls back to its default path.
-        if (fragCode.find(define) == std::string::npos) {
+        if (stageCode.find(define) == std::string::npos) {
             releaseSources();
             missingVariants()[key] = true;
             return 0;
@@ -130,12 +134,12 @@ GLuint ShaderLoader::acquireProgram(const std::string& vertexAssetKey,
 
         // The preamble must follow #version (it has to be the first statement); without one, prepend.
         size_t insertAt = 0;
-        const size_t versionPos = fragCode.find("#version");
+        const size_t versionPos = stageCode.find("#version");
         if (versionPos != std::string::npos) {
-            const size_t eol = fragCode.find('\n', versionPos);
-            insertAt = (eol == std::string::npos) ? fragCode.size() : eol + 1;
+            const size_t eol = stageCode.find('\n', versionPos);
+            insertAt = (eol == std::string::npos) ? stageCode.size() : eol + 1;
         }
-        fragCode.insert(insertAt, preamble + "\n");
+        stageCode.insert(insertAt, preamble + "\n");
     }
 
     GLuint program = compileAndLink(vertCode, fragCode);
@@ -183,6 +187,12 @@ void ShaderLoader::releaseProgram(const CacheKey& key)
 GLuint ShaderLoader::compileAndLink(const std::string& vertexSource,
     const std::string& fragmentSource)
 {
+    // Linked before (this driver, these exact sources): straight from the binary cache.
+    const uint64_t cacheKey = ProgramBinaryCache::Key({ { GL_VERTEX_SHADER, &vertexSource }, { GL_FRAGMENT_SHADER, &fragmentSource } });
+    if (GLuint cached = ProgramBinaryCache::TryLoad(cacheKey))
+        return cached;
+    ProgramBinaryCache::EnableParallelCompile();
+
     GLuint vs = compileShader(vertexSource.c_str(), GL_VERTEX_SHADER);
     if (!vs) return 0;
 
@@ -192,6 +202,7 @@ GLuint ShaderLoader::compileAndLink(const std::string& vertexSource,
     GLuint program = glCreateProgram();
     glAttachShader(program, vs);
     glAttachShader(program, fs);
+    ProgramBinaryCache::MarkRetrievable(program);
     glLinkProgram(program);
 
     glDeleteShader(vs);
@@ -207,6 +218,7 @@ GLuint ShaderLoader::compileAndLink(const std::string& vertexSource,
         return 0;
     }
 
+    ProgramBinaryCache::Store(program, cacheKey);
     return program;
 }
 

@@ -16,15 +16,20 @@ layout(location = 0) out vec4 FragColor;
 // texture units are bound, see RenderSystem::AdditivePass.
 uniform vec3 uCameraPos;
 
-// Animated per frame by LaserWallRenderSystem
+// Shared by every beam, set per frame by LaserWallRenderSystem
 uniform float uTime;
-uniform float uIntensity;    // 0 = off .. 1 = fully energised
-uniform float uWarning;      // 0..1 blend towards the warning look
-uniform float uWarnTension;  // 0..1 over the warning window: stutter goes from mostly-off to mostly-on
-uniform float uFlash;        // 1 the instant the beam energises, decays to 0
+
+// Per beam (MeshComponent::instanceParams, driven by LaserWallRenderSystem), passed through by laser_wall.vert:
+// all the beams share one Material and are drawn in one instanced call.
+flat in vec4 vBeamParams0;   // x = power, y = warning, z = warn tension, w = flash
+flat in vec4 vBeamParams1;   // x = seed
+#define uIntensity   vBeamParams0.x   // 0 = off .. 1 = fully energised
+#define uWarning     vBeamParams0.y   // 0..1 blend towards the warning look
+#define uWarnTension vBeamParams0.z   // 0..1 over the warning window: stutter goes from mostly-off to mostly-on
+#define uFlash       vBeamParams0.w   // 1 the instant the beam energises, decays to 0
+#define uSeed        vBeamParams1.x   // desyncs walls from each other
 
 // Set once per Material
-uniform float uSeed;         // desyncs walls from each other
 uniform vec3  uBeamColor;    // halo, normal state
 uniform vec3  uWarnColor;    // halo, warning state
 uniform vec3  uHotColor;     // filament, HDR

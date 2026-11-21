@@ -124,35 +124,34 @@ private:
     GLint locOffset = -1;
     GLint locTexture = -1;
 
-    // Built by BuildGlyphs for the current text: its vertices (also uploaded to vbo) and each glyph's texture.
+    // Built by BuildGlyphs for the current text: its vertices (also uploaded to vbo) and the font's atlas.
     std::vector<float> vertices;
-    std::vector<GLuint> glyphTextures;
+    GLuint atlasTexture = 0;
 
     // Lays the text out in world space and uploads it; returns how many glyph quads it produced.
     int BuildGlyphs(const WorldText& text, const glm::vec3& anchor, const glm::vec3& right, const glm::vec3& up) {
         vertices.clear();
-        glyphTextures.clear();
+        const Font* font = fonts->GetFont(text.fontName);
+        if (!font) return 0;
+        atlasTexture = font->atlas;
 
         // Same reference as UIText's fontSize: the loaded size of a capital letter.
-        const Character* refChar = fonts->GetCharacter(text.fontName, U'H');
-        if (!refChar) refChar = fonts->GetCharacter(text.fontName, U'A');
-        float capHeight = refChar ? static_cast<float>(refChar->size.y) : 48.0f;
-        if (capHeight <= 0.0f) capHeight = 48.0f;
-        const float scale = text.height / capHeight;   // font pixels -> world units
+        const float scale = text.height / font->capHeight;   // font pixels -> world units
 
         const std::u32string codepoints = Utf8::Decode(text.text);
 
         float width = 0.0f;
         for (char32_t c : codepoints) {
-            if (const Character* ch = fonts->GetCharacter(text.fontName, c))
+            if (const Character* ch = font->Get(c))
                 width += (ch->advance >> 6) * scale;
         }
 
         float cursorX = -text.pivot.x * width;
         const float baselineY = -text.pivot.y * text.height;
 
+        size_t glyphCount = 0;
         for (char32_t c : codepoints) {
-            const Character* ch = fonts->GetCharacter(text.fontName, c);
+            const Character* ch = font->Get(c);
             if (!ch) continue;
 
             const float x0 = cursorX + ch->bearing.x * scale;
@@ -163,21 +162,21 @@ private:
 
             if (ch->size.x == 0 || ch->size.y == 0) continue;            // spaces: advance only
 
-            // FreeType bitmaps are uploaded top row first: v = 0 is the glyph's top.
+            // Its rectangle in the atlas, whose rows go top first: uv.y (v0) is the glyph's top.
             const glm::vec3 bl = anchor + right * x0 + up * y0;
             const glm::vec3 br = anchor + right * x1 + up * y0;
             const glm::vec3 tl = anchor + right * x0 + up * y1;
             const glm::vec3 tr = anchor + right * x1 + up * y1;
-            PushVertex(bl, 0.0f, 1.0f);
-            PushVertex(tr, 1.0f, 0.0f);
-            PushVertex(tl, 0.0f, 0.0f);
-            PushVertex(bl, 0.0f, 1.0f);
-            PushVertex(br, 1.0f, 1.0f);
-            PushVertex(tr, 1.0f, 0.0f);
-            glyphTextures.push_back(ch->textureID);
+            const glm::vec4& uv = ch->uv;
+            PushVertex(bl, uv.x, uv.w);
+            PushVertex(tr, uv.z, uv.y);
+            PushVertex(tl, uv.x, uv.y);
+            PushVertex(bl, uv.x, uv.w);
+            PushVertex(br, uv.z, uv.w);
+            PushVertex(tr, uv.z, uv.y);
+            ++glyphCount;
         }
 
-        const size_t glyphCount = glyphTextures.size();
         if (glyphCount == 0) return 0;
 
         if (glyphCount > vboCapacityGlyphs) {
@@ -192,14 +191,12 @@ private:
         vertices.insert(vertices.end(), { p.x, p.y, p.z, u, v });
     }
 
-    // One draw per glyph: every glyph is its own texture in FontManager.
+    // The whole text in one draw: every glyph of the font is in its atlas.
     void DrawGlyphs(int glyphCount, const glm::vec4& color, const glm::vec3& worldOffset) {
         glUniform4fv(locColor, 1, glm::value_ptr(color));
         glUniform3fv(locOffset, 1, glm::value_ptr(worldOffset));
-        for (int i = 0; i < glyphCount; i++) {
-            glBindTexture(GL_TEXTURE_2D, glyphTextures[i]);
-            glDrawArrays(GL_TRIANGLES, i * 6, 6);
-        }
+        glBindTexture(GL_TEXTURE_2D, atlasTexture);
+        glDrawArrays(GL_TRIANGLES, 0, glyphCount * 6);
     }
 
     void InitGL() {

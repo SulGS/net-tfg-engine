@@ -26,15 +26,24 @@ private:
     AudioManager& operator=(const AudioManager&) = delete;
 
     static AudioSystem* audioSystem;
-    static EntityManager* entityManager;
+    // The world whose sounds play (its renderer's EntityManager). Only compared, never dereferenced, off the render
+    // thread: the audio thread works from the snapshots that world's render frames publish.
+    static std::atomic<EntityManager*> entityManager;
     static std::mutex            audioMutex;
+
+    // Render -> audio mailbox (small lock, held for a swap): the latest frame's snapshot, play requests of frames the
+    // audio thread hasn't seen yet folded in. Audio -> render: entities to destroy.
+    static std::mutex            snapshotMutex;
+    static AudioFrameSnapshot    pendingSnapshot;
+    static bool                  pendingFresh;
+    static std::vector<std::pair<const void*, Entity>> destroyRequests;
     static std::thread           audioThread;
     static std::atomic<bool>     threadRunning;
 
 	static std::string currentMusicFile;
 
-    // Set by FlushEntities during client teardown so Update() doesn't re-init sources mid-cleanup (avoids ghost audio).
-    static std::atomic<bool>     flushing;
+    // Audio thread only: the snapshot the last tick ran on.
+    static AudioFrameSnapshot    lastSnapshot;
 
 public:
     static void Start() {
@@ -64,39 +73,82 @@ public:
     }
 
     static void SetEntityManager(EntityManager* em) {
-        std::lock_guard<std::mutex> lock(audioMutex);
         entityManager = em;
     }
 
+    // Render thread, end of a frame of the world `em`, WITH its EntityManager mutex held (IECSGameRenderer::Render):
+    // hands the audio thread this frame's listener and sources, and destroys what the audio thread asked to. Play
+    // requests are consumed here (the component's `play` goes back to false), so each sounds once.
+    static void PublishFrame(EntityManager& em) {
+        if (entityManager.load() != &em) return;   // not the world that is playing
+
+        AudioFrameSnapshot snap;
+        snap.owner = &em;
+        {
+            auto listenerQuery = em.CreateQuery<AudioListenerComponent, Transform>();
+            for (auto [ent, listener, t] : listenerQuery) {
+                snap.hasListener = true;
+                snap.listenerPos = t->getPosition();
+                snap.listenerRot = t->getRotation();
+                break;
+            }
+        }
+        {
+            auto sourceQuery = em.CreateQuery<AudioSourceComponent, Transform>();
+            for (auto [ent, audio, t] : sourceQuery) {
+                snap.sources.push_back({ ent, *audio, t->getPosition() });
+                audio->play = false;
+            }
+        }
+
+        std::vector<std::pair<const void*, Entity>> toDestroy;
+        {
+            std::lock_guard<std::mutex> lock(snapshotMutex);
+            if (pendingFresh && pendingSnapshot.owner == snap.owner) {
+                // The audio thread hasn't taken the previous one: keep its play requests.
+                std::unordered_map<Entity, bool> pendingPlay;
+                for (const auto& s : pendingSnapshot.sources)
+                    if (s.desc.play) pendingPlay[s.entity] = true;
+                if (!pendingPlay.empty())
+                    for (auto& s : snap.sources)
+                        if (pendingPlay.count(s.entity)) s.desc.play = true;
+            }
+            pendingSnapshot = std::move(snap);
+            pendingFresh = true;
+            toDestroy.swap(destroyRequests);
+        }
+
+        for (const auto& [owner, ent] : toDestroy) {
+            if (owner != &em || !em.IsEntityValid(ent)) continue;
+            if (!em.GetComponent<AudioSourceComponent>(ent)) continue;   // id reused by something else
+            em.DestroyEntity(ent);
+        }
+    }
+
     // Call BEFORE CloseClient()/unloadBin(): releases every AL source held by the closing client's entities so they don't leak into the pool or keep playing as ghost audio.
+    // The sources live in the audio thread's mirror, not in the components, so the closing world's EntityManager isn't
+    // touched (no lock on it either).
     static void FlushEntities(EntityManager* em) {
         if (!em) return;
 
         std::lock_guard<std::mutex> lock(audioMutex);
-        if (!audioSystem) return;
 
-        // Block Update() from running while we tear down sources.
-        flushing = true;
-
-        // Runs on the game thread while the closing scene may still be mid-Render() on the render thread (it stays in
-        // activeInstances until CloseClient's task runs), so its EntityManager mutex is needed like any other access.
-        // Lock order audioMutex -> EntityManager mutex, same as audioLoop(); Render() never takes audioMutex.
-        em->acquireMutex();
-        auto sourceQuery = em->CreateQuery<AudioSourceComponent, Transform>();
-        for (auto [ent, audio, t] : sourceQuery) {
-            if (audio->initialized) {
-                audioSystem->cleanupSourceAndUntrack(*audio, ent);
+        // Stop publishing for it, and drop what it already published.
+        EntityManager* expected = em;
+        entityManager.compare_exchange_strong(expected, nullptr);
+        {
+            std::lock_guard<std::mutex> slock(snapshotMutex);
+            if (pendingSnapshot.owner == em) {
+                pendingSnapshot = AudioFrameSnapshot{};
+                pendingFresh = false;
             }
-        }
-        em->releaseMutex();
-
-        // Detach the EM so the audio loop won't call Update() on a
-        // destroyed EntityManager on its next tick.
-        if (entityManager == em) {
-            entityManager = nullptr;
+            destroyRequests.erase(std::remove_if(destroyRequests.begin(), destroyRequests.end(),
+                [em](const std::pair<const void*, Entity>& r) { return r.first == em; }), destroyRequests.end());
         }
 
-        flushing = false;
+        if (!audioSystem) return;
+        audioSystem->FlushOwner(em);
+        lastSnapshot = AudioFrameSnapshot{};
 
         Debug::Info("AudioManager") << "Flushed audio entities for closing client\n";
     }
@@ -106,7 +158,7 @@ public:
     // sources are kept. Lock order audioMutex -> EntityManager mutex, same as audioLoop().
     static void StopAllSources() {
         std::lock_guard<std::mutex> lock(audioMutex);
-        if (audioSystem) audioSystem->StopAllSources(entityManager);
+        if (audioSystem) audioSystem->StopAllSources(entityManager.load());
     }
 
     static void PlayMusic(const std::string& file, bool loop = true) {
@@ -215,14 +267,31 @@ private:
             float dt = std::chrono::duration<float>(now - lastTick).count();
             lastTick = now;
 
-            // FIX: snapshot entityManager and call Update() under the same lock, so FlushEntities can't null it out mid-tick and cause ghost audio.
+            // Under audioMutex, so FlushEntities can't tear the world's sources down mid-tick (ghost audio). No ECS lock:
+            // the tick runs on the newest snapshot the render thread published (or the last one again, positions
+            // unchanged, when no frame came in since).
             {
                 std::lock_guard<std::mutex> lock(audioMutex);
+                // Music doesn't depend on any world: its stream is refilled every tick.
+                if (audioSystem) audioSystem->UpdateMusic();
+                {
+                    std::lock_guard<std::mutex> slock(snapshotMutex);
+                    if (pendingFresh) {
+                        lastSnapshot = std::move(pendingSnapshot);
+                        pendingSnapshot = AudioFrameSnapshot{};
+                        pendingFresh = false;
+                    }
+                }
 
-                // Skip this tick while FlushEntities is tearing down sources.
-                if (!flushing && entityManager && audioSystem) {
-                    std::vector<EventEntry> events;
-                    audioSystem->Update(*entityManager, events, false, dt);
+                if (audioSystem && lastSnapshot.owner && lastSnapshot.owner == entityManager.load()) {
+                    std::vector<Entity> destroy;
+                    audioSystem->Update(lastSnapshot, dt, destroy);
+                    // Taken: a reused snapshot must not play them again.
+                    for (auto& s : lastSnapshot.sources) s.desc.play = false;
+                    if (!destroy.empty()) {
+                        std::lock_guard<std::mutex> slock(snapshotMutex);
+                        for (Entity e : destroy) destroyRequests.emplace_back(lastSnapshot.owner, e);
+                    }
                 }
             }
 
@@ -260,11 +329,15 @@ private:
 };
 
 AudioSystem* AudioManager::audioSystem = nullptr;
-EntityManager* AudioManager::entityManager = nullptr;
+std::atomic<EntityManager*> AudioManager::entityManager{ nullptr };
+std::mutex        AudioManager::snapshotMutex;
+AudioFrameSnapshot AudioManager::pendingSnapshot;
+bool              AudioManager::pendingFresh = false;
+std::vector<std::pair<const void*, Entity>> AudioManager::destroyRequests;
+AudioFrameSnapshot AudioManager::lastSnapshot;
 std::mutex        AudioManager::audioMutex;
 std::thread       AudioManager::audioThread;
 std::atomic<bool> AudioManager::threadRunning{ false };
-std::atomic<bool> AudioManager::flushing{ false };
 std::string AudioManager::currentMusicFile = "";
 
 #endif // AUDIO_MANAGER_HPP

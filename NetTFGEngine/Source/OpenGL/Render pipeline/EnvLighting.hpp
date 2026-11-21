@@ -37,11 +37,9 @@ namespace EnvLighting
 // ---- Environment lighting (engine/env_lighting.glsl, see EnvLighting.hpp) ----
 uniform samplerCubeArray uEnvPrefiltered;  // unit 10 - prefiltered radiance, layer 0 = sky, 1..N = probes
 uniform sampler2D        uEnvBrdfLUT;      // unit 11 - RG = split-sum scale/bias for (NdotV, perceptual roughness)
-uniform int   uEnvEnabled;                 // 0: EnvLighting() returns black (setting off, or no map built yet)
-uniform int   uEnvProbeCount;              // probes in the SSBO after the sky (layers 1..uEnvProbeCount)
-uniform float uEnvMaxLod;                  // last mip = perceptual roughness 1
-uniform float uEnvIntensity;               // the "intensity" setting: reflections and ambient alike
-uniform int   uEnvDebugView;               // 1: the material outputs only the environment term
+// uEnvEnabled (0: EnvLighting() returns black), uEnvProbeCount (probes after the sky), uEnvMaxLod (last mip =
+// perceptual roughness 1), uEnvIntensity (the "intensity" setting), uEnvDebugView (1: only the environment term):
+#include "engine/frame.glsl"
 
 struct EnvProbe {
     vec4 sh[9];     // irradiance / pi, constants folded in: evaluate with the bare polynomials (EnvIrradiance)

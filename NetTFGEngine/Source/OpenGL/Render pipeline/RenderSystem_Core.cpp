@@ -173,6 +173,7 @@ void RenderSystem::Update(EntityManager& entityManager,
     glm::vec3 cameraPos = cameraTransform->getPosition();
 
     auto meshQuery = entityManager.CreateQuery<MeshComponent, Transform>();
+    BeginInstanceFrame();
 
     const auto& rs = RenderSettings::instance();
 
@@ -357,10 +358,12 @@ void RenderSystem::ReleaseGPUResources()
     buf(m_shadowDataSSBO);
     prog(m_shadowShader);
     buf(m_dirLightUBO);
+    buf(m_frameUBO);
     fbo(m_dirShadowFBO);
     tex(m_dirShadowTex);
     smp(m_dirShadowCmpSampler);
     prog(m_dirShadowShader);
+    prog(m_dirShadowShaderInstanced);
     // GBuffer
     fbo(m_gbufferFBO);
     tex(m_gbufferNormalTex);
@@ -369,6 +372,10 @@ void RenderSystem::ReleaseGPUResources()
     tex(m_gbufferVelocityTex);
     tex(m_gbufferDepthTex);
     prog(m_gbufferShader);
+    prog(m_gbufferShaderInstanced);
+    buf(m_instanceVBO);
+    m_instanceCapacity = 0;
+    m_instanceOffset = 0;
     // SSAO / SSR / motion blur
     DeleteScreenSpace();
     prog(m_linearDepthShader);

@@ -17,6 +17,7 @@
 #include "Utils/AssetManager.hpp"
 #include "Utils/Debug/Debug.hpp"
 #include "OpenGL/Render pipeline/RenderSettings.hpp"
+#include "OpenGL/Render pipeline/InstancedVariant.hpp"
 
 struct PreparedTexture {
     int width = 0;
@@ -599,6 +600,9 @@ namespace MeshBufferLoader
         // location 3 — tangent (vec4, w = bitangent handedness)
         glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, tangent));
         glEnableVertexAttribArray(3);
+        // locations 8-13 — per-instance model + params (RenderSystem's instanced batches)
+        InstancedVariant::SetupVertexArray();
+        buffer.instanceAttribs = true;
 
         glBindVertexArray(0);
 

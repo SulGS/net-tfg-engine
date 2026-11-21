@@ -11,6 +11,8 @@
 #include "RenderSettings.hpp"
 #include "EnvLighting.hpp"
 #include "LightGrid.hpp"
+#include "FrameUniforms.hpp"
+#include "InstancedVariant.hpp"
 #include "GpuPassTimer.hpp"
 #include <glm/gtc/type_ptr.hpp>
 #include <vector>
@@ -160,6 +162,10 @@ private:
     GLuint m_shadowCmpSampler = 0;   // depth-compare sampler for the same cube array (hardware PCF taps, unit 8)
     GLuint m_shadowFBO = 0;
     GLuint m_shadowShader = 0;
+    // The point shadow shader writes gl_Layer from the vertex stage (ARB_shader_viewport_layer_array or
+    // AMD_vertex_shader_layer): one instanced draw per mesh covers every face it falls in. Without it ShadowPass
+    // attaches and draws one face at a time.
+    bool   m_shadowLayerFromVS = false;
     GLuint m_shadowDataSSBO = 0;
     int    m_shadowRes = 512;
     int    m_shadowCount = 0;
@@ -168,6 +174,7 @@ private:
 
     // Directional light UBO (binding 2), one GPUDirLight struct; colorEnabled.a == 0 means the shader skips the term.
     GLuint m_dirLightUBO = 0;
+    GLuint m_frameUBO = 0;          // FrameUniforms::Block at FrameUniforms::kBinding
 
     // Directional light cascaded shadow maps: one DEPTH32F array layer per cascade. The texture reads raw depth (PCSS
     // blocker search, unit 9); m_dirShadowCmpSampler reads it with hardware depth compare (PCF taps, unit 6).
@@ -175,6 +182,7 @@ private:
     GLuint m_dirShadowCmpSampler = 0;
     GLuint m_dirShadowFBO = 0;
     GLuint m_dirShadowShader = 0;
+    GLuint m_dirShadowShaderInstanced = 0;   // same, model per instance (InstancedVariant.hpp)
     int    m_dirShadowRes = 0;          // as allocated (InitDirShadowMap may lower the setting to fit the memory cap)
     int    m_dirCascadeCount = 0;       // array layers allocated
     bool   m_dirLightCastsShadows = false;
@@ -320,7 +328,23 @@ private:
     GLuint m_envFBO = 0;
     GLuint m_envProbeSSBO = 0;         // GPUEnvProbe[1 + kMaxProbes]
     std::vector<GPUEnvProbe> m_envProbeData;   // [0] = sky, [i] = probe i (SH filled once captured)
-    std::vector<bool>        m_envProbeReady;  // [i] = probe i captured since its last change
+    std::vector<bool>        m_envProbeReady;  // [i] = probe i has a capture in the prefiltered array
+    std::vector<bool>        m_envProbeDirty;  // [i] = needs a (re)capture; the old one stays in use meanwhile
+    std::vector<bool>        m_envProbeHasSH;  // [i] = its SH arrived (async readback, see QueueCaptureSH)
+    // A capture spread over frames (recaptures): the probe layer being captured and its next face; -1 = none.
+    int      m_envCapLayer = -1;
+    int      m_envCapFace = 0;
+    // SH readbacks in flight: the capture's small mip copied into a PBO, read a few frames later once its fence has
+    // signalled, so the CPU never waits for the GPU (glGetTexImage into client memory stalled the whole pipeline).
+    struct PendingSH { GLuint pbo = 0; GLsizeiptr bytes = 0; GLsync fence = nullptr; int layer = -1; int n = 0;
+                       uint64_t setHash = 0; uint64_t seq = 0; };
+    std::vector<PendingSH> m_envPendingSH;
+    uint64_t m_envPendingSeq = 0;
+    // Probe captures shade with the lights nearest the probe only (no Forward+ grid there: every fragment would loop
+    // over all of them). Their own small SSBO, bound at binding 0 instead of m_lightSSBO.
+    GLuint   m_probeLightSSBO = 0;
+    int      m_captureLightCount = 0;
+    std::vector<GPUPointLight> m_cpuLights;   // this frame's light SSBO contents (CollectLightsPass)
     int      m_envProbeCount = 0;      // probes in the SSBO after the sky
     bool     m_envSkyReady = false;
     uint64_t m_envSkyHash = 0;         // sky + directional light the current layer 0 was rendered with
@@ -333,6 +357,7 @@ private:
 
     // Shader programs
     GLuint m_gbufferShader = 0;
+    GLuint m_gbufferShaderInstanced = 0;     // same, model per instance, for meshes that did not move this frame
     GLuint m_tonemapShader = 0;
     GLuint m_bloomThreshShader = 0;
     GLuint m_bloomKawaseShader = 0;
@@ -417,20 +442,55 @@ private:
     void DrawSkyFace(const EnvironmentSkyComponent& sky, int face);   // into whatever cube face is attached
     void RenderSkyToCapture(const EnvironmentSkyComponent& sky);
     // The 6 faces of the static scene seen from pos into the capture cube, the sky behind it.
+    // Faces [firstFace, firstFace + faceCount) only, so a capture can be spread over several frames.
     void CaptureProbeScene(EntityManager::Query<MeshComponent, Transform>& meshQuery,
-        const EnvironmentSkyComponent& sky, const glm::vec3& pos, float nearPlane, float farPlane);
-    // Capture cube (mips regenerated here) -> prefiltered array layer, and its SH into m_envProbeData[layer].
+        const EnvironmentSkyComponent& sky, const glm::vec3& pos, float nearPlane, float farPlane,
+        int firstFace = 0, int faceCount = 6);
+    // Capture cube (mips regenerated here) -> prefiltered array layer.
     void PrefilterCaptureInto(int layer);
+    // SH of the capture cube into `out` right now (synchronous readback: the sky, on a change).
     void ProjectCaptureSH(GPUEnvProbe& out);
+    // Same for a probe layer, without waiting: queued here, written by PollCaptureSH when the GPU is done.
+    void QueueCaptureSH(int layer);
+    // Finishes the readbacks whose fence has signalled (all of them, waiting, with waitAll).
+    void PollCaptureSH(bool waitAll);
+    void FinishCaptureSH(PendingSH& p, bool wait);
+    void ReleasePendingSH();
+    // The lights nearest `pos` into m_probeLightSSBO (m_captureLightCount of them).
+    void UploadCaptureLights(const glm::vec3& pos);
     bool EnvironmentActive() const;     // setting on and the sky map built: what uEnvEnabled says
 
     // Lighting inputs every lit material reads, shared by ShadingPass and the probe captures: light SSBOs/UBO, shadow
     // maps (units 5, 6, 8, 9), SSAO (unit 7) and the environment (units 10, 11, SSBO 3). probeCapture: AO 1, no point
     // light shadows (this frame's maps include moving casters), and the environment is the sky alone (the probe being
     // captured, and those around it, must not show up in it).
-    void BindLightingInputs(bool probeCapture);
+    // Binds the lights, shadows, environment and Forward+ inputs and uploads the frame uniform block for this
+    // viewpoint (the camera, or a probe face: no SSAO, no point shadows, no light grid).
+    void BindLightingInputs(bool probeCapture, const glm::vec3& cameraPos);
     void UnbindLightingInputs();
-    void SetLightingUniforms(Material* mat, const glm::vec3& cameraPos, bool probeCapture);
+    void UploadFrameUniforms(const glm::vec3& cameraPos, bool probeCapture);
+
+    // glGetUniformLocation through a cache keyed by (program, name POINTER): `name` must be a string literal (or
+    // otherwise outlive the program). The post-process / pass code looked ~100 names up by string every frame.
+    // Emptied by LinkProgram, since a new program can reuse a deleted one's id.
+    static GLint CachedUniformLocation(GLuint program, const char* name);
+
+    // ---- Instanced batches (InstancedVariant.hpp) ----
+    // Per-instance data of every batch this frame, appended into one stream buffer (orphaned at the frame start and
+    // whenever it fills up; grows to the frame's need).
+    GLuint     m_instanceVBO = 0;
+    GLsizeiptr m_instanceCapacity = 0;
+    GLintptr   m_instanceOffset = 0;
+    // Copies `count` instances into the stream buffer; returns their byte offset for Mesh::drawInstanced.
+    GLintptr UploadInstances(const InstancedVariant::Instance* data, size_t count);
+    void BeginInstanceFrame();
+
+    struct DrawItem { MeshComponent* meshC; glm::mat4 model; };
+    // Draws the items with their own materials, in their order, except that items sharing a MeshBuffer and a Material
+    // go out together as ONE instanced draw (at the position of the first of them) when the material has an instanced
+    // variant. additive: geometry only, uCameraPos (and per-mesh uCameraPosLocal, which rules out batching) set.
+    void DrawItemsBatched(const std::vector<DrawItem>& items, const glm::mat4& view, const glm::mat4& projection,
+        const glm::vec3& cameraPos, bool additive);
 
     // Per-frame passes
     // Clears targetFBO and draws sourceTex (render resolution) over all of it with the copy shader.

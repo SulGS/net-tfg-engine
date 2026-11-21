@@ -46,18 +46,40 @@ private:
 
     std::unique_ptr<FontManager> fontManager;
 
-    GLuint shaderProgram;
-    GLuint textShaderProgram;  // Separate shader for text
-    GLuint quadVAO, quadVBO;
-    GLuint textVAO, textVBO;
+    // One program and one stream buffer for the whole UI (see uiBatchVertexShader in the .cpp).
+    static constexpr int kFloatsPerVertex = 9;   // vec2 pos, vec2 uv, vec4 colour, float mode
+    GLuint batchProgram = 0;
+    GLint  locBatchProjection = -1;
+    GLint  locBatchTexture = -1;
+    GLuint batchVAO = 0, batchVBO = 0;
+    size_t batchCapacityVertices = 0;
+    std::vector<float> batchVertices;   // queued quads, in painter's order
+    GLuint batchTexture = 0;            // the texture they use (0 = none yet: solid quads only)
 
     // Orthographic.
     glm::mat4 projection;
 
     void InitializeShaders();
-    void InitializeQuad();
-    void InitializeTextRendering();
+    void InitializeBatch();
     void UpdateProjection();
+
+    // Queues a quad from p0 (top-left) to p1 with uv0/uv1 at those corners. mode: 0 solid, 1 image, 2 glyph.
+    void PushQuad(const glm::vec2& p0, const glm::vec2& p1, const glm::vec2& uv0, const glm::vec2& uv1,
+        const glm::vec4& color, GLuint texture, float mode);
+    // Draws everything queued (on a texture change, a clip change and at the end of the frame).
+    void Flush();
+
+    // A string decoded once: its glyphs and metrics at `scale`.
+    struct TextLine {
+        std::vector<const Character*> glyphs;
+        float width = 0.0f;
+        float maxBearingY = 0.0f;   // font pixels (unscaled), tallest glyph above the baseline
+        float top = 0.0f;           // scaled, highest glyph top above the baseline
+        float bottom = 0.0f;        // scaled, lowest glyph bottom (<= 0)
+    };
+    TextLine LayoutText(const Font& font, const std::string& text, float scale) const;
+    // Queues the line's glyphs from cursorX on the baseline; returns the cursor after the last one.
+    float PushTextLine(const TextLine& line, float cursorX, float baselineY, float scale, const glm::vec4& color);
 
     void RenderUIImage(const UIElement* element, const UIImage* image);
     void RenderUIText(const UIElement* element, const UIText* text);
@@ -95,7 +117,6 @@ private:
 
     GLuint CompileShader(const char* source, GLenum type);
     GLuint CreateShaderProgram();
-    GLuint CreateTextShaderProgram();
 };
 
 #endif // UIRENDERSYSTEM_HPP

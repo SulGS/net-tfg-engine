@@ -30,18 +30,26 @@ public:
     void draw() const;
     void drawGeometryOnly() const;
 
+    // Instanced versions (InstancedVariant.hpp): `count` instances whose data starts at `offset` in `instanceVBO`.
+    // The caller has bound the instanced program. Only when canDrawInstanced().
+    bool canDrawInstanced() const { return buffer && buffer->instanceAttribs; }
+    void drawInstanced(GLuint instanceVBO, GLintptr offset, GLsizei count) const;
+    void drawGeometryInstanced(GLuint instanceVBO, GLintptr offset, GLsizei count) const;
+
+    // The shared MeshBuffer's VAO (0 without one): meshes with the same one can be batched together.
+    GLuint bufferVAO() const { return buffer ? buffer->VAO : 0; }
+
     // GBuffer pre-pass — binds only albedo (unit 0), normal map (unit 1) and MR map (unit 2),
-    // then draws geometry. The caller must have already set uModel/uView/uProjection
-    // on the gbuffer shader via glUniform before calling this.
+    // then draws geometry. The caller must have already set its matrices on the gbuffer shader; its sampler units are
+    // fixed at link time (Material::ApplyEngineSamplerUnits).
     void drawGBuffer(GLuint gbufferShader) const;
+    // Same with `count` instances from instanceVBO (the caller bound an instanced GBuffer program).
+    void drawGBufferInstanced(GLuint instanceVBO, GLintptr offset, GLsizei count) const;
 
     // Keep render() as a convenience wrapper for other use cases
     void render(const glm::mat4& model,
         const glm::mat4& view,
         const glm::mat4& projection) const;
-
-    // Depth pre-pass — only MVP, no material/texture work
-    void drawDepthOnly(const glm::mat4& mvp, GLuint depthShader) const;
 
     Material* getMaterial() const { return material.get(); }
 
@@ -64,11 +72,6 @@ private:
 
     std::optional<MeshBuffer> buffer;
     std::shared_ptr<Material> material;
-
-    GLuint m_fallbackWhite;
-    GLuint m_fallbackBlack;
-    GLuint m_fallbackNormal;
-    GLuint m_fallbackMR;
 };
 
 #endif // MESH_HPP

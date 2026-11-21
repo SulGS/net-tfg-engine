@@ -21,13 +21,8 @@ uniform samplerCubeArrayShadow uShadowCubeArrayCmp; // unit 8 - same cubemap arr
 uniform sampler2DArrayShadow uDirShadowMap; // unit 6 - directional light cascades, depth-compare sampler (hardware PCF)
 uniform sampler2DArray uDirShadowDepth;      // unit 9 - same cascades, raw depth (PCSS blocker search)
 uniform sampler2D        uSSAOTex;         // unit 7 — screen-space AO, reduced res (all 1.0 when SSAO is off)
-uniform int              uSSAOScale;       // its resolution divisor (1, 2 or 4)
 
-uniform vec3  uCameraPos;
-uniform int   uShadowCount;
-uniform int   uLightCount;
-uniform int   uShadowRes;
-uniform int   uDirShadowRes;
+#include "engine/frame.glsl"   // uCameraPos, uShadowCount, uLightCount, uShadowRes, uShadowSamples, uDirShadowRes, uSSAOScale...
 
 // -------------------------------------------------------
 // Lava look (set once per Material)
@@ -146,8 +141,9 @@ float ReceiverPlaneDist(vec3 dir, vec3 planeOffset, vec3 Ng, float fallback)
 // so an offset of k equals k / dist world units on the receiver. One cube texel is ~2/res of that.
 float ShadowPCSS(int shadowIdx, vec3 lightPos, float farPlane, float sourceRadius)
 {
-    const int kBlockerSamples = 16;
-    const int kPCFSamples     = 32;
+    // Tap counts from the shadow filter quality (16/32 if the engine didn't set them).
+    const int kBlockerSamples = uShadowSamples.x > 0 ? uShadowSamples.x : 16;
+    const int kPCFSamples     = uShadowSamples.y > 0 ? uShadowSamples.y : 32;
 
     vec3  Ng       = normalize(vN); // geometric normal: the bias must not follow the normal map
     vec3  toFrag   = vWorldPos - lightPos;
@@ -188,6 +184,8 @@ float ShadowPCSS(int shadowIdx, vec3 lightPos, float farPlane, float sourceRadiu
     }
 
     if (blockerCount == 0) return 1.0;
+    // Every search tap blocked: fully inside the shadow, the PCF taps (inside the same region) would all agree.
+    if (blockerCount == kBlockerSamples) return 0.0;
 
     // 2) Penumbra width on the receiver from similar triangles, as an angle from the light. Never below ~1.5 texels so
     //    contact shadows stay antialiased, never past the region the search looked at.
@@ -233,8 +231,8 @@ vec3 DirShadowCoord(int c, vec3 p)
 
 float DirShadowCascade(int c, vec3 Ng, float NdotL, float phi)
 {
-    const int kBlockerSamples = 16;
-    const int kPCFSamples     = 24;
+    const int kBlockerSamples = uShadowSamples.z > 0 ? uShadowSamples.z : 16;
+    const int kPCFSamples     = uShadowSamples.w > 0 ? uShadowSamples.w : 24;
 
     float texelWorld = uDirCascadeTexel[c];
     float depthRange = uDirCascadeDepthRange[c];
@@ -260,6 +258,20 @@ float DirShadowCascade(int c, vec3 Ng, float NdotL, float phi)
 
     float bias = 0.5 * texelWorld / depthRange;
 
+    // Farthest cascade when there are 3 or more: few texels per unit and far from the camera, where a soft penumbra
+    // can't be told apart. Plain 4-tap PCF (hardware bilinear compares) instead of the blocker search + PCF.
+    if (c >= 2 && c == int(uDirLightParams.x) - 1)
+    {
+        float r  = 1.5 * texelUV;
+        float sh = 0.0;
+        for (int i = 0; i < 4; i++)
+        {
+            vec2 o = VogelDisk(i, 4, phi) * r;
+            sh += texture(uDirShadowMap, vec4(coord.xy + o, layer, coord.z + dot(dz, o) - bias));
+        }
+        return sh * 0.25;
+    }
+
     // 1) Blocker search.
     float searchUV = clamp(uDirLightParams.y * kDirOccluderReach / texelWorld, 2.0, 32.0) * texelUV;
 
@@ -274,6 +286,8 @@ float DirShadowCascade(int c, vec3 Ng, float NdotL, float phi)
     }
 
     if (blockerCount == 0) return 1.0;
+    // Every search tap blocked: fully inside the shadow, the PCF taps (inside the same region) would all agree.
+    if (blockerCount == kBlockerSamples) return 0.0;
 
     // 2) Penumbra from the average blocker distance; at least 1.5 texels so hard contact edges stay antialiased.
     float blockerDist = max(coord.z - blockerSum / float(blockerCount), 0.0) * depthRange;
