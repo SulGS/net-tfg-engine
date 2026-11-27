@@ -4,6 +4,7 @@
 
 #include "ecs/ecs_common.hpp"
 #include "OpenGL/MeshComponent.hpp"
+#include "Utils/SceneFreeze.hpp"
 #include "OpenAL/AudioComponents.hpp"
 #include "../Components.hpp"
 #include "LaserVisuals.hpp"
@@ -53,6 +54,8 @@ class ShieldRenderSystem : public ISystem
 public:
     void Update(EntityManager& entityManager, std::vector<EventEntry>& events, bool isServer, float deltaTime) override
     {
+        // Scene frozen (F9, --debug): shader clock and fades stand still, a raised shield shows at full power (Utils/SceneFreeze.hpp).
+        deltaTime = SceneFreeze::AnimDt(deltaTime);
         time += deltaTime;
 
         auto shipQuery = entityManager.CreateQuery<Transform, Playable, SpaceShip>();
@@ -90,7 +93,8 @@ public:
 
                 if (up)
                 {
-                    shield->power = std::min(shield->power + deltaTime / SPIN_UP_SECONDS, 1.0f);
+                    shield->power = SceneFreeze::SnapEasing() ? 1.0f
+                        : std::min(shield->power + deltaTime / SPIN_UP_SECONDS, 1.0f);
                     shield->lastTicks = ship->shieldTicks;
                     const float expire = (ship->shieldTicks < EXPIRE_WARN_TICKS)
                         ? 1.0f - static_cast<float>(ship->shieldTicks) / EXPIRE_WARN_TICKS

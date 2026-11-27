@@ -964,6 +964,7 @@ void RenderSystem::UploadFrameUniforms(const glm::vec3& cameraPos, bool probeCap
     b.envMaxLod = (float)std::max(m_envMips - 1, 0);
     b.envIntensity = rs.getEnvIntensity();
     b.envDebugView = (!probeCapture && rs.getEnvDebugView()) ? 1 : 0;
+    b.envSkyStandIn = kEnvSkyStandInReflection;
 
     glBindBuffer(GL_UNIFORM_BUFFER, m_frameUBO);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(b), &b);

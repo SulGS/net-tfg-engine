@@ -511,23 +511,21 @@ namespace MeshBufferLoader
         return out;
     }
 
-    // GL half: render thread only.
-    inline MeshBuffer FinishMeshBuffer(PreparedMesh& prepared)
+    // Uploads one prepared texture into `id` (new, or an existing one being re-specified by ReloadMeshTextures). Its
+    // level bytes are freed as they go up. Render thread only.
+    inline void UploadPreparedTexture(PreparedTexture& tex, GLuint id, float anisotropy)
     {
-        MeshBuffer buffer{};
-        if (!prepared.ok)
-            return buffer;
+        auto chainLength = [](int cw, int ch) { int n = 1; while (cw > 1 || ch > 1) { cw = std::max(1, cw / 2); ch = std::max(1, ch / 2); ++n; } return n; };
 
-        const float anisotropy = RenderSettings::instance().getAnisotropy();
+        glBindTexture(GL_TEXTURE_2D, id);
 
-        std::vector<GLuint> textureIds(prepared.textures.size(), 0);
-        for (size_t t = 0; t < prepared.textures.size(); ++t) {
-            PreparedTexture& tex = prepared.textures[t];
+        // Re-specified texture: how many levels it had, so the ones the new chain doesn't reach are freed below.
+        GLint oldW = 0, oldH = 0;
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &oldW);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &oldH);
+        const int oldLevels = (oldW > 0 && oldH > 0) ? chainLength(oldW, oldH) : 0;
 
-            GLuint id = 0;
-            glGenTextures(1, &id);
-            glBindTexture(GL_TEXTURE_2D, id);
-
+        {
             int w = tex.width, h = tex.height;
             for (size_t level = 0; level < tex.levels.size(); ++level) {
                 if (tex.precompressed)
@@ -541,23 +539,46 @@ namespace MeshBufferLoader
                 // Each level's bytes are only needed for its upload: free them as we go, not at the end.
                 std::vector<uint8_t>().swap(tex.levels[level]);
             }
+        }
 
-            if (tex.compressed)
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(tex.levels.size()) - 1);
-            else
-                glGenerateMipmap(GL_TEXTURE_2D);
+        const int newLevels = tex.compressed ? static_cast<int>(tex.levels.size()) : chainLength(tex.width, tex.height);
+        if (tex.compressed)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, newLevels - 1);
+        else
+            glGenerateMipmap(GL_TEXTURE_2D);
 
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, anisotropy);
+        // Smaller than before: the old chain's extra levels would stay allocated (ignored, past the chain). Zero-sized
+        // images release them.
+        for (int level = newLevels; level < oldLevels; ++level)
+            glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
-            // At large world scale the GPU otherwise always picks mip 0 on normal maps, producing a specular dot.
-            if (tex.isNormalMap)
-                glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.0f);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, anisotropy);
 
-            glBindTexture(GL_TEXTURE_2D, 0);
+        // At large world scale the GPU otherwise always picks mip 0 on normal maps, producing a specular dot.
+        if (tex.isNormalMap)
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.0f);
+
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    // GL half: render thread only.
+    inline MeshBuffer FinishMeshBuffer(PreparedMesh& prepared)
+    {
+        MeshBuffer buffer{};
+        if (!prepared.ok)
+            return buffer;
+
+        const float anisotropy = RenderSettings::instance().getAnisotropy();
+
+        std::vector<GLuint> textureIds(prepared.textures.size(), 0);
+        for (size_t t = 0; t < prepared.textures.size(); ++t) {
+            GLuint id = 0;
+            glGenTextures(1, &id);
+            UploadPreparedTexture(prepared.textures[t], id, anisotropy);
             textureIds[t] = id;
         }
 
@@ -607,5 +628,35 @@ namespace MeshBufferLoader
         glBindVertexArray(0);
 
         return buffer;
+    }
+
+    // Re-uploads a loaded mesh's textures at the current settings (base mip, compression, anisotropy) into the GL
+    // textures it already has: every copy of the MeshBuffer (one per Mesh) keeps naming the right ones. Geometry is left
+    // as it is (no setting changes it). Render thread only. AssetManager::reloadLoaded<MeshBuffer>() drives it.
+    inline bool ReloadMeshTextures(MeshBuffer& buffer, const uint8_t* data, size_t size)
+    {
+        PreparedMesh prepared = PrepareMeshBuffer(data, size);
+        if (!prepared.ok || prepared.subMeshes.size() != buffer.subMeshes.size())
+            return false;
+
+        // Prepared texture index -> the GL texture the same slot of the same submesh got at load (same file, same order).
+        std::vector<GLuint> ids(prepared.textures.size(), 0);
+        auto pair = [&](int index, GLuint id) {
+            if (index >= 0 && index < static_cast<int>(ids.size()) && id != 0) ids[index] = id;
+        };
+        for (size_t s = 0; s < prepared.subMeshes.size(); ++s) {
+            const PreparedSubMesh& p = prepared.subMeshes[s];
+            const SubMeshRange& b = buffer.subMeshes[s];
+            pair(p.diffuseTex, b.diffuseTex);
+            pair(p.normalTex, b.normalTex);
+            pair(p.mrTex, b.mrTex);
+            pair(p.occlusionTex, b.occlusionTex);
+            pair(p.emissiveTex, b.emissiveTex);
+        }
+
+        const float anisotropy = RenderSettings::instance().getAnisotropy();
+        for (size_t t = 0; t < prepared.textures.size(); ++t)
+            if (ids[t] != 0) UploadPreparedTexture(prepared.textures[t], ids[t], anisotropy);
+        return true;
     }
 }

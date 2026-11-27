@@ -21,6 +21,7 @@
 #include "Matchmaking/MatchmakingClient.hpp"
 #include "Client-Server/OnlineClient.hpp"
 #include "Utils/GameVersion.hpp"
+#include "Utils/DebugKeys.hpp"
 
 #include <openssl/evp.h>
 
@@ -444,7 +445,8 @@ public:
             element->layer = 10;
 
             UIText* version = em.AddComponent<UIText>(versionText, UIText{});
-            version->text = "v" + GameVersion::Get();
+            // Launched with --debug (debug keys on): said next to the version, to see at a glance that the flag took.
+            version->text = "v" + GameVersion::Get() + (DebugKeys::Enabled() ? "  Debug" : "");
             version->fontSize = 12.0f;
             version->SetColor(1.0f, 1.0f, 1.0f, 0.6f);
             version->SetFont("default");

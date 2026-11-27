@@ -2,6 +2,7 @@
 
 #include "ecs/ecs_common.hpp"
 #include "OpenGL/MeshComponent.hpp"
+#include "Utils/SceneFreeze.hpp"
 #include "../Components.hpp"
 
 // Drives "uTime" for every FluidSurface mesh (fluid.vert waves, water/lava.frag detail). Render-side clock only:
@@ -18,7 +19,7 @@ public:
 		float deltaTime
 	) override
 	{
-		time += deltaTime;
+		time += SceneFreeze::AnimDt(deltaTime);
 
 		auto query = entityManager.CreateQuery<MeshComponent, FluidSurface>();
 		for (auto [entity, meshC, fluidTag] : query)

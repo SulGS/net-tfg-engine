@@ -309,11 +309,14 @@ public:
     }
 
     // ---- Unreliable input bundles (see PACKET_INPUT_BUNDLE / PACKET_INPUT_RELAY in netcode_common.hpp) ----
-    // Bundle: type, count (u8), count x { frame (u32 BE), input }. The sender's player comes from its connection.
+    // Bundle: type, count (u8), count x { frame (u32 BE), viewTime (i32 BE, VIEW_TIME_UNKNOWN = -1), input }. The sender's
+    // player comes from its connection.
+    static constexpr size_t kBundleEntrySize = 4 + 4 + sizeof(InputBlob);
+
     void SendInputBundle(HSteamNetConnection conn, const std::vector<InputEntry>& entries) {
         if (!sockets || conn == k_HSteamNetConnection_Invalid || entries.empty()) return;
         const size_t count = std::min<size_t>(entries.size(), 255);
-        uint8_t buf[2 + 255 * (4 + sizeof(InputBlob))];
+        uint8_t buf[2 + 255 * kBundleEntrySize];
         size_t offset = 0;
         buf[offset++] = PACKET_INPUT_BUNDLE;
         buf[offset++] = static_cast<uint8_t>(count);
@@ -321,18 +324,22 @@ public:
             const uint32_t f = hostToBigEndian32(static_cast<uint32_t>(entries[i].frame));
             std::memcpy(buf + offset, &f, 4);
             offset += 4;
+            const uint32_t v = hostToBigEndian32(static_cast<uint32_t>(entries[i].viewTime));
+            std::memcpy(buf + offset, &v, 4);
+            offset += 4;
             std::memcpy(buf + offset, entries[i].input.data, sizeof(InputBlob));
             offset += sizeof(InputBlob);
         }
         sockets->SendMessageToConnection(conn, buf, static_cast<uint32>(offset), k_nSteamNetworkingSend_UnreliableNoNagle, nullptr);
     }
 
-    // False on a malformed packet (out is then empty). playerId is left -1: the caller knows who sent it.
+    // False on a malformed packet (out is then empty). playerId is left -1: the caller knows who sent it. viewTime is
+    // passed through as the client sent it; it is only trusted after LagCompensation::ClampViewTime.
     bool ParseInputBundle(const uint8_t* buf, size_t len, std::vector<InputEntry>& out) {
         out.clear();
         if (len < 2 || buf[0] != PACKET_INPUT_BUNDLE) return false;
         const size_t count = buf[1];
-        if (len < 2 + count * (4 + sizeof(InputBlob))) return false;
+        if (len < 2 + count * kBundleEntrySize) return false;
         size_t offset = 2;
         for (size_t i = 0; i < count; ++i) {
             InputEntry e{};
@@ -340,6 +347,10 @@ public:
             std::memcpy(&f, buf + offset, 4);
             offset += 4;
             e.frame = static_cast<int>(bigEndianToHost32(f));
+            uint32_t v = 0;
+            std::memcpy(&v, buf + offset, 4);
+            offset += 4;
+            e.viewTime = static_cast<int>(bigEndianToHost32(v));
             std::memcpy(e.input.data, buf + offset, sizeof(InputBlob));
             offset += sizeof(InputBlob);
             e.playerId = -1;

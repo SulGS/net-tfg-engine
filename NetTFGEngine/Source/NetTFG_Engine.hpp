@@ -332,6 +332,11 @@ private:
                 if (buffer.VBO) glDeleteBuffers(1, &buffer.VBO);
                 if (buffer.VAO) glDeleteVertexArrays(1, &buffer.VAO);
             });
+        // Textures again at the current settings, in place (AssetManager::reloadLoaded<MeshBuffer>(), after a preset change).
+        AssetManager::instance().registerReloader<MeshBuffer>(
+            [](MeshBuffer& buffer, const uint8_t* data, size_t size) {
+                return MeshBufferLoader::ReloadMeshTextures(buffer, data, size);
+            });
 
         AssetManager::instance().registerType<ShaderSource>(
             // Loader

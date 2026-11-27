@@ -5,6 +5,7 @@
 
 #include "ecs/ecs_common.hpp"
 #include "OpenGL/MeshComponent.hpp"
+#include "Utils/SceneFreeze.hpp"
 #include "../Components.hpp"
 #include "LaserVisuals.hpp"
 
@@ -48,7 +49,7 @@ public:
         float deltaTime
     ) override
     {
-        time += deltaTime;
+        time += SceneFreeze::AnimDt(deltaTime);   // Scene frozen (F9, --debug): shader clock stands still
 
         auto playerQuery =
             entityManager.CreateQuery<Transform, Playable, SpaceShip>();

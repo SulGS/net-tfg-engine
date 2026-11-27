@@ -157,7 +157,9 @@ public:
         int frameToSubmit = prediction_->SubmitLocalInput(localInput);
         // Unreliable, with the previous INPUT_REDUNDANCY - 1 inputs repeated: a lost packet is covered by the next one
         // instead of stalling everything behind it until a retransmission (see PACKET_INPUT_BUNDLE).
-        sentInputs_.push_back(InputEntry{ frameToSubmit, localInput, assignedPlayerId_ });
+        // Stamped with the server time on screen right now, so the server can rewind lag-compensated colliders to what
+        // this player was looking at (see ecs/Collisions/LagCompensation.hpp).
+        sentInputs_.push_back(InputEntry{ frameToSubmit, localInput, assignedPlayerId_, cWindow_->GetDisplayedServerTime() });
         while (sentInputs_.size() > static_cast<size_t>(INPUT_REDUNDANCY)) sentInputs_.erase(sentInputs_.begin());
         net_.SendInputBundle(serverConnection_, sentInputs_);
 

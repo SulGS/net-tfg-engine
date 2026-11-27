@@ -31,6 +31,8 @@
 #include "Utils/AssetManager.hpp"
 #include "OpenAL/AudioManager.hpp"
 #include "Utils/Input.hpp"
+#include "Utils/SceneFreeze.hpp"
+#include "Utils/DebugKeys.hpp"
 #include "Utils/Debug/Debug.hpp"
 
 #include <algorithm>
@@ -69,6 +71,162 @@ protected:
 
     // IGameLogic::GetPlayerNamesVersion last copied into this world's Playables; -1 forces a copy (new world).
     int playerNamesVersion = -1;
+
+    // A game state has been applied to this world since it was built: while SceneFreeze is active no other one is
+    // (the first one still is, or the scene would show its pre-state defaults).
+    bool stateApplied = false;
+
+    // --- F6 upscaler sweep (debug keys) ---------------------------------------------------------------------------
+    // The same frame captured once per upscaler, as Render/<timestamp>_<upscaler>.png. Runs over consecutive frames
+    // (the upscaler is applied by the final pass of a whole frame): kUpscaleSweepWarmup frames with the scene frozen
+    // first, so the captures don't differ by what moved just before (motion blur, particles), then one frame per
+    // upscaler. The upscaler and the freeze state are put back afterwards.
+    static constexpr int kUpscaleSweepWarmup = 2;
+    static constexpr int kUpscaleSweepCount = 4;
+    static constexpr UpscaleMode kUpscaleSweepModes[kUpscaleSweepCount] = {
+        UpscaleMode::Nearest, UpscaleMode::Bilinear, UpscaleMode::FSR1, UpscaleMode::NIS };
+    static constexpr const char* kUpscaleSweepNames[kUpscaleSweepCount] = { "nearest", "bilinear", "fsr1", "nis" };
+
+    int upscaleSweepFrame = -1;   // -1 = not sweeping; else frames since it started
+    UpscaleMode upscaleSweepRestoreMode = UpscaleMode::Bilinear;
+    bool upscaleSweepRestoreFreeze = false;
+    std::string upscaleSweepBase;
+
+    void StartUpscaleSweep(OpenGLWindow* window) {
+        int renderW = 0, renderH = 0;
+        RenderSettings::instance().computeRenderSize(window->getWidth(), window->getHeight(), renderW, renderH);
+        if (renderW == window->getWidth() && renderH == window->getHeight()) {
+            Debug::Warning("DebugKeys") << "F6: render resolution is native (" << renderW << "x" << renderH
+                << "), no upscaler is used. Set a lower render resolution first\n";
+            return;
+        }
+        upscaleSweepFrame = 0;
+        upscaleSweepRestoreMode = RenderSettings::instance().getUpscaleMode();
+        upscaleSweepRestoreFreeze = SceneFreeze::Active();
+        upscaleSweepBase = RenderSystem::DumpTimestamp();
+        SceneFreeze::Set(true);
+        Debug::Info("DebugKeys") << "F6: capturing every upscaler (render " << renderW << "x" << renderH
+            << " -> window " << window->getWidth() << "x" << window->getHeight() << ")\n";
+    }
+
+    // Before the frame renders: the upscaler of this frame's capture, and the capture request.
+    void PrepareUpscaleSweepFrame(RenderSystem* renderSys) {
+        if (upscaleSweepFrame < 0) return;
+        const int capture = upscaleSweepFrame - kUpscaleSweepWarmup;
+        if (capture < 0) return;
+        RenderSettings::instance().setUpscaleMode(kUpscaleSweepModes[capture]);
+        renderSys->RequestFinalFrameDump(upscaleSweepBase + "_" + kUpscaleSweepNames[capture]);
+    }
+
+    // After the frame rendered (and was captured): flags an upscaler that couldn't apply, moves on, ends the sweep.
+    void FinishUpscaleSweepFrame(RenderSystem* renderSys) {
+        if (upscaleSweepFrame < 0) return;
+        const int capture = upscaleSweepFrame - kUpscaleSweepWarmup;
+        if (capture >= 0 && renderSys->ActiveUpscaleMode() != kUpscaleSweepModes[capture]) {
+            Debug::Warning("DebugKeys") << "F6: " << kUpscaleSweepNames[capture]
+                << " can't apply at this resolution ratio (FSR/NIS only upscale, NIS up to 2x): its capture is bilinear\n";
+        }
+        ++upscaleSweepFrame;
+        if (capture == kUpscaleSweepCount - 1) EndUpscaleSweep();
+    }
+
+    void EndUpscaleSweep() {
+        if (upscaleSweepFrame < 0) return;
+        RenderSettings::instance().setUpscaleMode(upscaleSweepRestoreMode);
+        SceneFreeze::Set(upscaleSweepRestoreFreeze);
+        upscaleSweepFrame = -1;
+        Debug::Info("DebugKeys") << "F6: done, Render/" << upscaleSweepBase << "_<upscaler>.png\n";
+    }
+
+    // F1..F5 and the F7 sweep: a quality preset applied live, everything it decides rebuilt as if the scene had been
+    // loaded with it (not saved to disk):
+    //  - render pipeline (lights, shadows, MSAA, SSAO/SSR, env/probes, post): full RenderSystem reinit, as the settings
+    //    dropdown does;
+    //  - mesh textures (base mip, compression, anisotropy are read at load): re-uploaded in place from the bin.
+    static constexpr int kPresetCount = 5;
+    static constexpr const char* kPresetNames[kPresetCount] = { "VeryLow", "Low", "Medium", "High", "Ultra" };
+
+    static void ApplyPresetLive(int preset, RenderSystem* renderSys) {
+        const auto start = std::chrono::steady_clock::now();
+        RenderSettings::instance().setPreset(static_cast<QualityPreset>(preset));
+        const size_t meshes = AssetManager::instance().reloadLoaded<MeshBuffer>();
+        renderSys->needsReinit = true;
+        Debug::Info("DebugKeys") << "Quality preset -> " << kPresetNames[preset] << " (" << meshes
+            << " meshes' textures reloaded in "
+            << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() << " ms)\n";
+    }
+
+    // --- F7 preset sweep (debug keys) -----------------------------------------------------------------------------
+    // The same frozen frame captured once per quality preset, as Render/<timestamp>_<preset>.png. After each preset
+    // change the frame is only captured once the reflection probes are recaptured at the new settings
+    // (RenderSystem::IsEnvironmentSettled), and never before kPresetSweepMinFrames (reinit, first passes); a probe set
+    // that doesn't settle is captured anyway after kPresetSweepMaxFrames, with a warning. Every graphics setting (not
+    // just the preset: also the ones tuned on top of it) and the freeze state are put back afterwards.
+    static constexpr int kPresetSweepMinFrames = 10;
+    static constexpr int kPresetSweepMaxFrames = 600;
+
+    int presetSweepIndex = -1;    // preset being captured; -1 = not sweeping
+    int presetSweepWait = 0;      // frames rendered since that preset was applied
+    bool presetSweepCaptureNow = false;
+    std::string presetSweepRestore;   // RenderSettings::snapshot() from before the sweep
+    bool presetSweepRestoreFreeze = false;
+    std::string presetSweepBase;
+
+    bool SweepRunning() const { return upscaleSweepFrame >= 0 || presetSweepIndex >= 0; }
+
+    void StartPresetSweep(RenderSystem* renderSys) {
+        presetSweepRestore = RenderSettings::instance().snapshot();
+        presetSweepRestoreFreeze = SceneFreeze::Active();
+        presetSweepBase = RenderSystem::DumpTimestamp();
+        SceneFreeze::Set(true);
+        presetSweepIndex = 0;
+        presetSweepWait = 0;
+        presetSweepCaptureNow = false;
+        Debug::Info("DebugKeys") << "F7: capturing every quality preset\n";
+        ApplyPresetLive(presetSweepIndex, renderSys);
+    }
+
+    // Before the frame renders: the capture request, once the current preset has settled.
+    void PreparePresetSweepFrame(RenderSystem* renderSys) {
+        if (presetSweepIndex < 0 || !presetSweepCaptureNow) return;
+        renderSys->RequestFinalFrameDump(presetSweepBase + "_" + kPresetNames[presetSweepIndex]);
+    }
+
+    // After the frame rendered: next preset once this one was captured, or whether the next frame can be the capture.
+    void FinishPresetSweepFrame(RenderSystem* renderSys) {
+        if (presetSweepIndex < 0) return;
+        if (presetSweepCaptureNow) {
+            presetSweepCaptureNow = false;
+            if (++presetSweepIndex >= kPresetCount) { EndPresetSweep(renderSys); return; }
+            presetSweepWait = 0;
+            ApplyPresetLive(presetSweepIndex, renderSys);
+            return;
+        }
+        ++presetSweepWait;
+        if (presetSweepWait < kPresetSweepMinFrames) return;
+        if (renderSys->IsEnvironmentSettled()) {
+            presetSweepCaptureNow = true;
+        }
+        else if (presetSweepWait >= kPresetSweepMaxFrames) {
+            Debug::Warning("DebugKeys") << "F7: " << kPresetNames[presetSweepIndex] << ": reflection probes still not "
+                "settled after " << presetSweepWait << " frames, capturing anyway\n";
+            presetSweepCaptureNow = true;
+        }
+    }
+
+    void EndPresetSweep(RenderSystem* renderSys) {
+        if (presetSweepIndex < 0) return;
+        presetSweepIndex = -1;
+        presetSweepCaptureNow = false;
+        if (!RenderSettings::instance().restoreSnapshot(presetSweepRestore))
+            Debug::Error("DebugKeys") << "F7: couldn't restore the graphics settings from before the sweep\n";
+        SceneFreeze::Set(presetSweepRestoreFreeze);
+        if (renderSys) {
+            AssetManager::instance().reloadLoaded<MeshBuffer>();
+            renderSys->needsReinit = true;
+        }
+        Debug::Info("DebugKeys") << "F7: done, Render/" << presetSweepBase << "_<preset>.png\n";
+    }
 
     // Player names aren't in the game state blob GameState_To_ECSWorld reads: copied from the logic, only when they change.
     void SyncPlayerNames() {
@@ -141,6 +299,9 @@ private:
         world.Reset();
         hasLastRenderTime = false;
         playerNamesVersion = -1;
+        stateApplied = false;
+        EndUpscaleSweep();   // scene rebuilt mid-sweep: settings back as they were
+        EndPresetSweep(nullptr);   // (the new scene loads its textures with the restored settings)
 
         world.GetEntityManager().RegisterComponentType<Transform>();
         world.GetEntityManager().RegisterComponentType<Playable>();
@@ -234,17 +395,48 @@ public:
         EntityManager& em = world.GetEntityManager();
         em.acquireMutex();
 
-        GameState_To_ECSWorld(state);
+        // Debug keys: only when launched with --debug, and the plain F keys only without Ctrl/Alt held, which are
+        // left for the combinations (Utils/DebugKeys.hpp).
+        const bool debugKeys = DebugKeys::Enabled();
+
+        // F9: freeze / unfreeze the scene, see Utils/SceneFreeze.hpp.
+        if (DebugKeys::Tapped(GLFW_KEY_F9)) {
+            SceneFreeze::Toggle();
+            Debug::Info("SceneFreeze") << (SceneFreeze::Active() ? "Scene frozen\n" : "Scene running\n");
+        }
+
+        if (!SceneFreeze::Active() || !stateApplied) {
+            GameState_To_ECSWorld(state);
+            stateApplied = true;
+        }
         SyncPlayerNames();
 
         RenderSystem* renderSys = world.GetSystem<RenderSystem>();
 
         // F12: dump this frame's image after every render pass plus all render targets to Render/<timestamp>/.
-        if (Input::KeyTapped(GLFW_KEY_F12))
+        if (DebugKeys::Tapped(GLFW_KEY_F12))
             renderSys->RequestDebugDump();
         // F11: only the final frame, without the HUD/UI, to Render/<timestamp>.png.
-        if (Input::KeyTapped(GLFW_KEY_F11))
+        if (DebugKeys::Tapped(GLFW_KEY_F11))
             renderSys->RequestFinalFrameDump();
+
+        // F6: one capture per upscaler (StartUpscaleSweep). F7: one capture per quality preset (StartPresetSweep).
+        // One sweep at a time, and F1..F5 wait for it to end.
+        if (!SweepRunning() && DebugKeys::Tapped(GLFW_KEY_F6))
+            StartUpscaleSweep(window);
+        if (!SweepRunning() && DebugKeys::Tapped(GLFW_KEY_F7))
+            StartPresetSweep(renderSys);
+        PrepareUpscaleSweepFrame(renderSys);
+        PreparePresetSweepFrame(renderSys);
+
+        // F1..F5: quality preset Very low..Ultra, live (ApplyPresetLive).
+        if (debugKeys && !SweepRunning()) {
+            for (int i = 0; i < kPresetCount; ++i) {
+                if (!DebugKeys::Tapped(GLFW_KEY_F1 + i)) continue;
+                ApplyPresetLive(i, renderSys);
+                break;
+            }
+        }
 
         // Checked every frame rather than on wasResized(): the render resolution setting can change without the
         // window doing so. Resize() is a no-op when nothing changed. The flag is still consumed so it doesn't linger.
@@ -276,6 +468,8 @@ public:
         auto t1 = std::chrono::high_resolution_clock::now();
         // Minimized: keep game/audio systems advancing, skip only GL drawing.
         world.Update(false, NextRenderDeltaTime(), window->isMinimized());
+        FinishUpscaleSweepFrame(renderSys);
+        FinishPresetSweepFrame(renderSys);
 
 		for (auto& system : world.GetSystems()) {
 			if (system.get()->requestRenderReinit) {

@@ -14,6 +14,7 @@
 #include "game/GameVersionInfo.hpp"
 #include "Utils/GameVersion.hpp"
 #include "Utils/LoadingScreenStyle.hpp"
+#include "Utils/DebugKeys.hpp"
 
 
 #include "NetTFG_Engine.hpp"
@@ -66,6 +67,10 @@ int main(int argc, char** argv) {
 
 	// Matchmaker address: --matchmaker host:port overrides matchmaking.cfg (created with defaults if missing).
 	// --gl-debug: OpenGL debug context, driver errors go to the log (same as NETTFG_GL_DEBUG=1).
+	// --debug: debug keys on (F1..F5 quality preset, F6 capture per upscaler, F7 capture per preset, F9 freeze scene,
+	// F11 final frame capture,
+	// F12 render dump; see
+	// Utils/DebugKeys.hpp). Without it those keys do nothing.
 	MatchmakerAddress matchmaker = LoadMatchmakerAddress();
 	for (int i = 1; i < argc; ++i) {
 		const std::string arg = argv[i];
@@ -76,6 +81,10 @@ int main(int argc, char** argv) {
 		}
 		else if (arg == "--gl-debug") {
 			OpenGLWindow::requestDebugContext(true);
+		}
+		else if (arg == "--debug") {
+			DebugKeys::Enable();
+			Debug::Info("Client") << "--debug: debug keys on (F1-F5 preset, F6 upscaler captures, F7 preset captures, F9 freeze, F11 capture, F12 render dump)\n";
 		}
 	}
 	g_matchmaker.SetServer(matchmaker);

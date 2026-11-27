@@ -6,6 +6,7 @@
 
 #include "ecs/ecs_common.hpp"
 #include "OpenGL/MeshComponent.hpp"
+#include "Utils/SceneFreeze.hpp"
 #include "../Components.hpp"
 #include "LaserVisuals.hpp"
 
@@ -94,6 +95,14 @@ class LaserWallRenderSystem : public ISystem
         vis->warning = MoveToward(vis->warning, warning ? 1.0f : 0.0f, deltaTime / WARNING_BLEND_TIME);
         vis->warnTime = warning ? vis->warnTime + deltaTime : 0.0f;
 
+        // Scene frozen (F9, --debug): the settled look (full/warning/off power, no energise flash) rather than wherever the ease was.
+        if (SceneFreeze::SnapEasing())
+        {
+            vis->flash = 0.0f;
+            vis->power = targetPower;
+            vis->warning = warning ? 1.0f : 0.0f;
+        }
+
         // Fully faded out: stop drawing it altogether (also skips the uniform uploads).
         mesh->enabled = vis->power > 0.002f;
         UpdateWallLights(lights, vis);
@@ -124,6 +133,8 @@ public:
         const int x_size = 5;
         const int y_size = 5;
 
+        // Scene frozen (F9, --debug): beam shader clock, wall easing and tile fall all stand still (Utils/SceneFreeze.hpp).
+        deltaTime = SceneFreeze::AnimDt(deltaTime);
         time += deltaTime;
         timePushed = false;
 

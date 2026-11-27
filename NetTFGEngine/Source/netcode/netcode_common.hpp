@@ -111,10 +111,20 @@ struct InputBlob {
     uint8_t data[4];
 };
 
+// Lag compensation (see ecs/Collisions/LagCompensation.hpp): a point in server time with sub-tick precision, in
+// 1/VIEW_TIME_SCALE of a tick. Frame numbers are those of GameStateBlob::frame, i.e. the state the server sends after
+// simulating frame - 1, so viewTime = 120 * VIEW_TIME_SCALE means "exactly state 120 was on screen".
+constexpr int VIEW_TIME_SCALE = 256;
+constexpr int VIEW_TIME_UNKNOWN = -1;
+
 struct InputEntry {
     int frame;
     InputBlob input;
     int playerId;
+    // Server time the client was DRAWING when it generated this input (VIEW_TIME_SCALE units): the interpolated server
+    // state, not its own prediction. Only the server reads it, for lag-compensated collision queries; it is not part of
+    // the simulation's input (operator== ignores it, the input relay doesn't forward it, prediction never uses it).
+    int viewTime = VIEW_TIME_UNKNOWN;
 };
 
 struct InputDelayPacket {
@@ -280,7 +290,8 @@ constexpr uint8_t PACKET_CLIENT_READY = 14;
 // Inputs travel UNRELIABLE with redundancy (protocol of game version 0.3.0). Reliable, a lost packet held back
 // everything behind it until its retransmission (an extra round trip of head-of-line blocking), and the server relayed
 // every input as its own message to every peer (12 players x 11 x 30 Hz ~ 4,000 messages/s).
-//   PACKET_INPUT_BUNDLE (client -> server, every tick): the last INPUT_REDUNDANCY local inputs, each with its frame.
+//   PACKET_INPUT_BUNDLE (client -> server, every tick): the last INPUT_REDUNDANCY local inputs, each with its frame
+//     and the server time the client was drawing (InputEntry::viewTime, for lag compensation; protocol of 0.3.1).
 //     A lost packet's inputs arrive in the next ones; the server drops frames it already has.
 //   PACKET_INPUT_RELAY (server -> every client, once per tick): the last RELAY_REDUNDANCY inputs of every player,
 //     serialized once for all peers; each client skips its own player's.

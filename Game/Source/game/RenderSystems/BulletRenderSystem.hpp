@@ -4,6 +4,7 @@
 
 #include "ecs/ecs_common.hpp"
 #include "OpenGL/MeshComponent.hpp"
+#include "Utils/SceneFreeze.hpp"
 #include "../Components.hpp"
 #include "LaserVisuals.hpp"
 
@@ -25,12 +26,15 @@ public:
         float deltaTime
     ) override
     {
+        // Scene frozen (F9, --debug): shader clock and age stand still, a bolt shows past its spawn ramp (Utils/SceneFreeze.hpp).
+        deltaTime = SceneFreeze::AnimDt(deltaTime);
         time += deltaTime;
 
         auto bulletQuery = entityManager.CreateQuery<ECSBullet, MeshComponent, BulletVisual>();
         for (auto [entity, bullet, mesh, visual] : bulletQuery)
         {
             visual->age += deltaTime;
+            if (SceneFreeze::SnapEasing()) visual->age = std::max(visual->age, LIGHT_RAMP_SECONDS);
 
             const float fade = std::clamp(bullet->lifetime / FADE_TICKS, 0.0f, 1.0f);
 

@@ -16,6 +16,7 @@
 #include "Utils/PlayerKey.hpp"
 #include "Utils/GameVersion.hpp"
 #include "game/GameVersionInfo.hpp"
+#include "ecs/Collisions/LagCompensationTest.hpp"
 
 void PrintHelp() {
     std::cout << "Usage:\n"
@@ -28,6 +29,7 @@ void PrintHelp() {
         << "  --join-timeout <seconds>   Stop if the players haven't joined in time (default: 0 = never).\n"
         << "  --empty-timeout <seconds>  Stop when nobody has been connected for this long (default: 0 = never).\n"
         << "  --help                     Show this help message.\n"
+        << "  --lagcomp-test             Run the engine's lag compensation self-test and measurement, then exit.\n"
         << "\nThe player key check is on by default: every client must send the key given for\n"
         << "its id in --allowed, so without --no-key-check the server needs --allowed id:key.\n"
         << "\nSet by the matchmaking server when it launches a match:\n"
@@ -70,6 +72,10 @@ int main(int argc, char** argv) {
         if (a == "--help") {
             PrintHelp();
             return 0;
+        }
+        if (a == "--lagcomp-test") {
+            // Engine self-test and measurement of the lag compensation (no network); see LagCompensationTest.hpp.
+            return LagCompensationTest::Run(std::cout);
         }
 
         if (a == "--port" && i + 1 < argc) port = static_cast<uint16_t>(std::atoi(argv[++i]));

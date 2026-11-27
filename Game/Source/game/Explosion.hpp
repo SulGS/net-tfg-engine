@@ -13,6 +13,7 @@
 #include "ecs/ecs_common.hpp"
 #include "OpenGL/Particles/ParticleEmitterComponent.hpp"
 #include "OpenGL/Particles/ParticlePresets.hpp"
+#include "Utils/SceneFreeze.hpp"
 #include "Components.hpp"
 
 // One blast point light: waits `delay`, then for `duration` its intensity falls exponentially from `peakIntensity`,
@@ -254,7 +255,7 @@ public:
 		auto lightQuery = entityManager.CreateQuery<PointLightComponent, ExplosionLight>();
 		for (auto [entity, light, blast] : lightQuery)
 		{
-			blast->age += deltaTime;
+			blast->age += SceneFreeze::AnimDt(deltaTime);   // scene frozen (F9 with --debug): the light holds
 			const float t = blast->age - blast->delay;
 
 			if (t >= blast->duration)

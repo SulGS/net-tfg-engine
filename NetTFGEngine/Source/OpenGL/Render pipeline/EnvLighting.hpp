@@ -18,7 +18,12 @@
 //     reflects, so diffuse = albedo * SH(N).
 //
 // Probes blend by how deep the point is inside their box (fading over blendDistance at the faces); what is left of
-// the weight goes to the sky. Box probes are parallax corrected (Lagarde & Zanuttini 2012): the reflection ray is
+// the weight goes to the sky.
+//
+// Sky-only quality (no probe captures, RenderSettings::getEnvProbesEnabled false): the probes' boxes are still sent,
+// marked as stand-ins (center.w < 0). Inside them the sky's reflection is scaled by uEnvSkyStandIn: a probe there would
+// show the enclosed arena, much darker than the open sky, so unscaled the metals came out far brighter than with probes.
+// Diffuse keeps the sky's SH, and outside every box (the lava) the sky reflects as it is. Box probes are parallax corrected (Lagarde & Zanuttini 2012): the reflection ray is
 // intersected with the box and the probe is sampled toward that hit, as if the captured scene lay on the box faces.
 
 namespace EnvLighting
@@ -120,6 +125,13 @@ vec3 EnvLighting(vec3 P, vec3 N, vec3 Ng, vec3 V, vec3 albedo, vec3 F0,
     {
         float w = EnvProbeWeight(i, P);
         if (w <= 0.0) continue;
+        if (envProbes[i].center.w < 0.0) {
+            // Stand-in (sky-only quality, see above): the sky, its reflection dimmed.
+            irradiance += w * EnvIrradiance(0, N);
+            radiance   += w * uEnvSkyStandIn * EnvRadiance(0, R, lod);
+            wsum       += w;
+            continue;
+        }
         irradiance += w * EnvIrradiance(i, N);
         radiance   += w * EnvRadiance(i, EnvProbeDirection(i, P, R), lod);
         wsum       += w;

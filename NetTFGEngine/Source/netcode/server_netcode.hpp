@@ -159,6 +159,8 @@ private:
             events = frameEvIt->second;
         }
 
+        // The logic needs the frame it simulates for lag compensation (input view times, collider history).
+        gameLogic->frame = frame;
         gameLogic->SimulateFrame(gameState, events, inputs);
 
         for (auto& event : gameLogic->generatedEvents) {

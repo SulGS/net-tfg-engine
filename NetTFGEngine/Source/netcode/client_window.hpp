@@ -105,6 +105,7 @@ class ClientWindow {
     bool loadScreenShown = false;    // this load lasted long enough to show the loading screen
     bool warmedUp = false;           // IsLevelLoaded() was reached once after the load (latched: later hitches don't count)
     bool lastHadRealState = false;   // both states had ticked at the last frame
+    std::atomic<int> displayedServerTime{ VIEW_TIME_UNKNOWN };   // see GetDisplayedServerTime()
     std::chrono::steady_clock::time_point loadStart;
     std::chrono::steady_clock::time_point loadEnd;
 
@@ -116,6 +117,7 @@ class ClientWindow {
         loadScreenShown = false;
         warmedUp = false;
         lastHadRealState = false;
+        displayedServerTime.store(VIEW_TIME_UNKNOWN, std::memory_order_relaxed);
         loadStart = loadEnd = std::chrono::steady_clock::now();
         smoothFramesSinceInit.store(0);
     }
@@ -153,6 +155,11 @@ public:
 
     // True once the scene is loaded and renders smoothly (any thread).
     bool IsLevelLoaded() const { return smoothFramesSinceInit.load() >= LOADED_SMOOTH_FRAMES; }
+
+    // Server time of the last frame drawn (VIEW_TIME_SCALE units, VIEW_TIME_UNKNOWN before the first): the point between
+    // PreviousServerState and CurrentServerState that the interpolation showed. Written by the render thread, read by the
+    // game thread when it stamps each input (InputEntry::viewTime) for the server's lag compensation.
+    int GetDisplayedServerTime() const { return displayedServerTime.load(std::memory_order_relaxed); }
 
     ClientWindow(std::function<void(LoadPlan&, const GameStateBlob&, OpenGLWindow*)> loadPlanCb,
         std::function<void(GameStateBlob&, OpenGLWindow*)> renderCb,
@@ -501,6 +508,15 @@ private:
                     serverInterpolationFactor = elapsedMs / (TICK_DURATION.count() / 1000.0f);
                     if (serverInterpolationFactor < 0.0f) serverInterpolationFactor = 0.0f;
                     if (serverInterpolationFactor > 1.0f) serverInterpolationFactor = 1.0f;
+                }
+
+                // The server time this frame shows (for the lag compensation stamp on the next inputs). Interpolates the
+                // frame numbers the same way the states are: prev + factor * (curr - prev).
+                {
+                    const int prevF = instance->PreviousServerState.frame;
+                    const int currF = instance->CurrentServerState.frame;
+                    const float shown = static_cast<float>(prevF) + serverInterpolationFactor * static_cast<float>(currF - prevF);
+                    instance->displayedServerTime.store(static_cast<int>(shown * VIEW_TIME_SCALE), std::memory_order_relaxed);
                 }
 
                 // Local: sweeps 0->1 over TICK_DURATION after each new predicted state.

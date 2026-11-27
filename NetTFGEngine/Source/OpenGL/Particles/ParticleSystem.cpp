@@ -1,6 +1,7 @@
 #include "ParticleSystem.hpp"
 #include "Utils/AssetManager.hpp"
 #include "Utils/Debug/Debug.hpp"
+#include "Utils/SceneFreeze.hpp"
 #include <glm/gtc/type_ptr.hpp>
 #include <algorithm>
 #include <cmath>
@@ -275,8 +276,9 @@ void ParticleSystem::Update(EntityManager& entityManager,
     for (auto& b : m_batches) b.data.clear();
 
     // deltaTime is real elapsed time (IECSGameRenderer::NextRenderDeltaTime). Clamped again here so a caller passing
-    // something huge can't queue hundreds of steps.
-    m_simAccum += std::clamp(deltaTime, 0.0f, kMaxFrameDt);
+    // something huge can't queue hundreds of steps. Scene frozen (F9 with --debug): no step at all, the particles stay
+    // where they are and are still drawn.
+    m_simAccum += std::clamp(SceneFreeze::AnimDt(deltaTime), 0.0f, kMaxFrameDt);
     int steps = static_cast<int>(m_simAccum / kSimStep);
     m_simAccum -= static_cast<float>(steps) * kSimStep;
 

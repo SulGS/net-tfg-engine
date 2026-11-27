@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,9 @@
 #include "ecs/UI/UIElement.hpp"
 #include "ecs/UI/UIText.hpp"
 #include "Utils/InputMap.hpp"
+#include "Utils/DebugKeys.hpp"
+#include "Utils/Debug/Debug.hpp"
+#include "../ArenaLayout.hpp"
 #include "../Components.hpp"
 #include "../GameActions.hpp"
 #include "GameResult.hpp"
@@ -17,6 +21,16 @@ class CameraFollowSystem : public ISystem
 {
 public:
     float debugZoomMultiplier = 1.25f; // 1.0 = normal, >1 = zoom out
+
+    // Capture aids, GameClient --debug only (Utils/DebugKeys.hpp). Each key toggles its view; pressing the other one
+    // switches straight to it. Combine with F9 (freeze) and F11 (frame without HUD) for the report's figures.
+    //   Ctrl+F1  Overview:  straight down on the whole arena
+    //   Ctrl+F2  ShipClose: close-up of whatever the camera is following (own ship, spectated one, death cam, winner)
+    enum class DebugView { None, Overview, ShipClose };
+    DebugView debugView = DebugView::None;
+
+    static constexpr float kShipCloseZoom = 0.3f;     // vs the gameplay framing (1.0): ~10 units from the ship
+    static constexpr float kOverviewMargin = 1.08f;   // a little lava around the arena's edge
 
     void Update(
         EntityManager& entityManager,
@@ -28,6 +42,13 @@ public:
         auto camQuery = entityManager.CreateQuery<Camera, Transform>();
         if (camQuery.Count() == 0)
             return;
+
+        HandleDebugKeys();
+        if (debugView == DebugView::Overview)
+        {
+            SetOverviewCamera(entityManager);
+            return;
+        }
 
         bool localAlive = false;
         bool localFound = false;
@@ -199,8 +220,51 @@ public:
     }
 
 private:
+    void HandleDebugKeys()
+    {
+        auto toggle = [this](DebugView view, const char* name) {
+            debugView = (debugView == view) ? DebugView::None : view;
+            Debug::Info("DebugKeys") << name << (debugView == view ? " on\n" : " off\n");
+        };
+        if (DebugKeys::Tapped(GLFW_KEY_F1, DebugKeys::Mod::Ctrl))
+            toggle(DebugView::Overview, "Ctrl+F1: top-down arena view");
+        if (DebugKeys::Tapped(GLFW_KEY_F2, DebugKeys::Mod::Ctrl))
+            toggle(DebugView::ShipClose, "Ctrl+F2: ship close-up");
+    }
+
+    // Straight down on the arena centre, high enough for the whole arena to fit both ways on screen. Screen up stays
+    // world +Y, like in the gameplay view.
+    static void SetOverviewCamera(EntityManager& entityManager)
+    {
+        const float lo = ArenaLayout::PillarCoord(0);
+        const float hi = ArenaLayout::PillarCoord(2 * MAP_SIZE);
+        const float centre = 0.5f * (lo + hi);
+        const float halfExtent = 0.5f * (hi - lo) * kOverviewMargin;
+
+        auto camQuery = entityManager.CreateQuery<Camera, Transform>();
+        for (auto [camEntity, cam, camTrans] : camQuery)
+        {
+            const float tanHalfFov = std::tan(glm::radians(cam->getFov()) * 0.5f);
+            const float aspect = std::max(cam->getAspectRatio(), 0.01f);
+            // Vertical fit needs halfExtent / tan; on a portrait window the horizontal one is the larger.
+            const float height = std::max(halfExtent, halfExtent / aspect) / tanHalfFov;
+            // Below the far plane with room for the lava under the arena.
+            const float clamped = std::min(height, cam->getFarPlane() * 0.8f);
+
+            camTrans->setPosition(glm::vec3(centre, centre, clamped));
+            cam->setTarget(glm::vec3(centre, centre, 0.0f));
+            cam->markViewDirty();
+        }
+    }
+
+    // Gameplay framing, or the close-up while Ctrl+F2 is on.
+    void SetCamera(EntityManager& entityManager, const glm::vec3& targetPos, float zoom) const
+    {
+        SetCameraAt(entityManager, targetPos, debugView == DebugView::ShipClose ? kShipCloseZoom : zoom);
+    }
+
     // Fixed top-down-ish framing: behind (-Y) and above the target, looking at it. zoom < 1 moves in, > 1 out.
-    static void SetCamera(EntityManager& entityManager, const glm::vec3& targetPos, float zoom)
+    static void SetCameraAt(EntityManager& entityManager, const glm::vec3& targetPos, float zoom)
     {
         auto camQuery = entityManager.CreateQuery<Camera, Transform>();
         for (auto [camEntity, cam, camTrans] : camQuery)

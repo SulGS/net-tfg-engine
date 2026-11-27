@@ -422,7 +422,8 @@ void RenderSystem::DumpStage(const char* name, StageImage kind, GLuint tex, int 
     Debug::Info("RenderSystem::DumpBuffers") << "Saved " << prefix << name << ".png\n";
 }
 
-// The window's back buffer as Render/<timestamp>.png (_2, _3... when several land in the same second).
+// The window's back buffer as Render/<timestamp>.png, or Render/<name>.png if RequestFinalFrameDump got one (_2, _3...
+// when the file already exists).
 void RenderSystem::DumpFinalFrame() const
 {
     std::error_code ec;
@@ -433,7 +434,7 @@ void RenderSystem::DumpFinalFrame() const
         return;
     }
 
-    const std::string base = std::string(kDumpDir) + "/" + DumpTimestamp();
+    const std::string base = std::string(kDumpDir) + "/" + (m_finalDumpName.empty() ? DumpTimestamp() : m_finalDumpName);
     std::string path = base + ".png";
     for (int n = 2; std::filesystem::exists(path); ++n)
         path = base + "_" + std::to_string(n) + ".png";

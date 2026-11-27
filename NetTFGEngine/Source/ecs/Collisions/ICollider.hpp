@@ -59,6 +59,11 @@ public:
 
     bool isEnabled = true;
 
+    // Server only: keep a short history of this collider so lag-compensated queries (CollisionSystem::Raycast2D/3D,
+    // OverlapCircle2D/OverlapSphere3D with a viewTime) test it where the querying player saw it, not where it is now.
+    // Meant for what players shoot at (other players, moving targets); see LagCompensation.hpp.
+    bool lagCompensated = false;
+
     OnCollisionEnterCallback onCollisionEnter = nullptr;
     OnCollisionStayCallback onCollisionStay = nullptr;
     OnCollisionExitCallback onCollisionExit = nullptr;

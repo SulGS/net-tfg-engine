@@ -19,6 +19,9 @@ protected:
 	EventProcessor* eventProcessor = nullptr;
 	DeltaProcessor* deltaProcessor = nullptr;
 	std::map<int, InputBlob> lastKnownInput;
+	// Lag compensation: how far behind the present (VIEW_TIME_SCALE units) each player's last stamped input was looking,
+	// reused while their input is repeated (late or lost packets) so a held action keeps its compensation.
+	std::map<int, int> lastKnownViewLag;
 
 public:
     ECSWorld world;
@@ -45,6 +48,11 @@ public:
             if (it != inputs.end()) {
                 play->input = it->second.input;
                 lastKnownInput[play->playerId] = it->second.input;
+                if (isServer) {
+                    play->viewTime = LagCompensation::ClampViewTime(it->second.viewTime, frame);
+                    if (play->viewTime == VIEW_TIME_UNKNOWN) lastKnownViewLag.erase(play->playerId);
+                    else lastKnownViewLag[play->playerId] = frame * VIEW_TIME_SCALE - play->viewTime;
+                }
             }
             else {
                 // No packet for this player this frame (late/lost/outrun by the tick timer): repeat their last input instead of
@@ -52,6 +60,12 @@ public:
                 // (the client already predicted the charge, so the bullet silently fails to spawn).
                 auto lastIt = lastKnownInput.find(play->playerId);
                 play->input = lastIt != lastKnownInput.end() ? lastIt->second : MakeZeroInputBlob();
+                if (isServer) {
+                    auto lagIt = lastKnownViewLag.find(play->playerId);
+                    play->viewTime = lagIt != lastKnownViewLag.end()
+                        ? LagCompensation::ClampViewTime(frame * VIEW_TIME_SCALE - lagIt->second, frame)
+                        : VIEW_TIME_UNKNOWN;
+                }
             }
         }
     }
@@ -107,6 +121,7 @@ public:
         auto lock = world.GetEntityManager().Lock();
         world.Reset();
         lastKnownInput.clear();
+        lastKnownViewLag.clear();
 
         delete eventProcessor;
 		delete deltaProcessor;
@@ -158,11 +173,16 @@ public:
         ProcessEvents(events);
 		ProcessInputs(inputs);
         gameFinished = world.Update(isServer, 1.0f / TICKS_PER_SECOND);
-        
+
         ECSWorld_To_GameState(state);
 
         if (isServer)
         {
+            // The state just produced is frame + 1 (what ServerNetcode labels it and the clients draw): record the
+            // lag-compensated colliders under that number (see LagCompensation.hpp).
+            if (CollisionSystem* collisions = world.GetSystem<CollisionSystem>())
+                collisions->RecordHistory(world.GetEntityManager(), frame + 1);
+
             this->generatedEvents = world.GetEvents();
             world.ClearEvents();
             GenerateDeltas(prevState, state);

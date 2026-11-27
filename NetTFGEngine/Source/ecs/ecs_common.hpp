@@ -3,6 +3,7 @@
 
 #include "netcode/netcode_common.hpp"
 #include "ecs.hpp"
+#include "Utils/SceneFreeze.hpp"
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -409,6 +410,10 @@ public:
     // offline. Filled from IGameLogic::SetPlayerNames: by IECSGameLogic in the logic world, by IECSGameRenderer in the
     // render world. Not part of the game state.
     std::string name;
+    // Server only: the server time this player was looking at when it produced the input of this tick (VIEW_TIME_SCALE
+    // units, already clamped; VIEW_TIME_UNKNOWN offline or before the first stamped input). Pass it to
+    // CollisionSystem's queries for actions that should be lag-compensated. Not part of the game state.
+    int viewTime = VIEW_TIME_UNKNOWN;
 
     Playable() : playerId(-1), input(MakeZeroInputBlob()), isLocal(false) {}
     Playable(int pid, InputBlob input, bool isLocal) : playerId(pid), input(input), isLocal(isLocal) {}
@@ -427,7 +432,8 @@ public:
                 glm::vec3 target = camera->getTarget();
                 glm::vec3 up = camera->getUp();
 
-                camera->applyShake(position, target, up, deltaTime);
+                // Scene frozen (F9 with --debug): the shake holds its current offset.
+                camera->applyShake(position, target, up, SceneFreeze::AnimDt(deltaTime));
 
                 glm::mat4 viewMatrix = glm::lookAt(position, target, up);
                 camera->setViewMatrix(viewMatrix);

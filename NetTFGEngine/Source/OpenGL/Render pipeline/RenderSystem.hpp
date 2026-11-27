@@ -123,8 +123,18 @@ public:
     void DumpBuffers(std::string dumpDir = {}) const;
     // Next Update() saves the frame after each pass (stage_NN_*.png) and then DumpBuffers(), all in one folder.
     void RequestDebugDump() { m_debugDumpRequested = true; }
-    // Next Update() saves only the finished frame (no UI, which is drawn after) as Render/<timestamp>.png.
-    void RequestFinalFrameDump() { m_finalDumpRequested = true; }
+    // Next Update() saves only the finished frame (no UI, which is drawn after) as Render/<timestamp>.png, or as
+    // Render/<name>.png when a name is given (render thread only, like Update).
+    void RequestFinalFrameDump(std::string name = {}) { m_finalDumpName = std::move(name); m_finalDumpRequested = true; }
+    // Upscaler the final pass really uses: the setting, or Bilinear where FSR/NIS can't apply (native, downscaling,
+    // NIS past 2x).
+    UpscaleMode ActiveUpscaleMode() const;
+    // The stamp the dumps are named with (local time, to the second).
+    static std::string DumpTimestamp();
+    // Reflection probes all captured at the current settings, their SH read back, no reinit pending: a frame
+    // rendered now looks like the settled one (debug F7 waits for this before each capture). Takes a frame or more after
+    // a reinit for the environment pass to see the probes again, so callers also wait a few frames.
+    bool IsEnvironmentSettled() const;
 
     void SetParticleSystem(ParticleSystem* ps) { m_particleSystem = ps; }
 
@@ -266,6 +276,7 @@ private:
 
     mutable std::atomic<bool> m_debugDumpRequested{ false };
     std::atomic<bool>         m_finalDumpRequested{ false };
+    std::string               m_finalDumpName;   // RequestFinalFrameDump's name, empty = timestamp
     void DumpFinalFrame() const;
 
     // Per-stage dump of the frame being rendered: folder for this frame (empty = not dumping) and next stage number.
@@ -274,7 +285,6 @@ private:
     std::string m_stageDumpDir;
     int         m_stageDumpIndex = 0;
     static std::string MakeDumpDir();
-    static std::string DumpTimestamp();
     // Saves tex (w x h, read as `kind`) as stage_NN_<name>.png when a stage dump is active. Restores the GL bindings it
     // touches, so it can run between passes. Window reads the default framebuffer's back buffer at the output size.
     void DumpStage(const char* name, StageImage kind, GLuint tex = 0, int w = 0, int h = 0);
@@ -327,6 +337,9 @@ private:
     GLuint m_envCaptureDepth = 0;      // depth renderbuffer for scene captures
     GLuint m_envFBO = 0;
     GLuint m_envProbeSSBO = 0;         // GPUEnvProbe[1 + kMaxProbes]
+    // Sky-only quality (VeryLow/Low): how much of the sky's reflection is kept inside the probes' boxes, standing in
+    // for the arena a capture would show (EnvLighting.hpp). Tuned by eye against the Medium preset's captures.
+    static constexpr float kEnvSkyStandInReflection = 0.3f;
     std::vector<GPUEnvProbe> m_envProbeData;   // [0] = sky, [i] = probe i (SH filled once captured)
     std::vector<bool>        m_envProbeReady;  // [i] = probe i has a capture in the prefiltered array
     std::vector<bool>        m_envProbeDirty;  // [i] = needs a (re)capture; the old one stays in use meanwhile
@@ -533,7 +546,6 @@ private:
     // Upscale mode actually used this frame: the setting, except FSR1/NIS fall back to Bilinear when they can't apply
     // (native or higher render resolution, beyond 2x for NIS, shaders failed) and nothing but Bilinear is needed at
     // native resolution.
-    UpscaleMode ActiveUpscaleMode() const;
 };
 
 #endif // RENDER_SYSTEM_HPP

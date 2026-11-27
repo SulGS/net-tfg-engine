@@ -74,6 +74,7 @@ public:
 
         inputs[0] = entry;
 
+        gameLogic_->frame = currentFrame_;   // offline: no view time, so nothing is rewound; keeps the history numbering sane
         gameLogic_->SimulateFrame(gameState_, events, inputs);
 
         cWindow_->setLocalState(gameState_);

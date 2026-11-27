@@ -5,6 +5,8 @@
 #include "BoxCollider3D.hpp"
 #include "CollisionHelpers.hpp"
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 void CollisionSystem::Update(EntityManager& entityManager, std::vector<EventEntry>& events, bool isServer, float deltaTime) {
     currentCollisions.clear();
@@ -323,13 +325,233 @@ std::vector<Entity> CollisionSystem::QueryRegion3D(EntityManager& entityManager,
 bool CollisionSystem::Raycast2D(EntityManager& entityManager, const glm::vec2& origin,
                                 const glm::vec2& direction, float maxDistance,
                                 Entity& hitEntity, glm::vec2& hitPoint) {
-    // TODO: Implement proper 2D raycast
-    return false;
+    RaycastHit hit;
+    if (!Raycast2D(entityManager, origin, direction, maxDistance, hit)) return false;
+    hitEntity = hit.entity;
+    hitPoint = glm::vec2(hit.point);
+    return true;
 }
 
 bool CollisionSystem::Raycast3D(EntityManager& entityManager, const glm::vec3& origin,
                                 const glm::vec3& direction, float maxDistance,
                                 Entity& hitEntity, glm::vec3& hitPoint) {
-    // TODO: Implement proper 3D raycast using helpers
-    return false;
+    RaycastHit hit;
+    if (!Raycast3D(entityManager, origin, direction, maxDistance, hit)) return false;
+    hitEntity = hit.entity;
+    hitPoint = hit.point;
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Lag compensation: history and rewound queries (see LagCompensation.hpp)
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+bool LayerInMask(CollisionLayer layer, CollisionLayer mask) {
+    return (static_cast<uint32_t>(layer) & static_cast<uint32_t>(mask)) != 0;
+}
+
+// Calls fn(entity, collider, type, center, halfExtents, radius) for every collider of one dimension with a Transform.
+// Same world-space shapes as the narrow phase: centre = position + offset, boxes axis-aligned (rotation ignored).
+template <typename Fn>
+void ForEachCollider(EntityManager& em, bool want3D, Fn&& fn) {
+    if (!want3D) {
+        auto circles = em.CreateQuery<CircleCollider2D, Transform>();
+        for (auto [e, c, t] : circles) {
+            const glm::vec3 p = t->getPosition();
+            fn(e, static_cast<ICollider*>(c), int(COLLIDER_CIRCLE_2D),
+               glm::vec3(p.x + c->offset.x, p.y + c->offset.y, 0.0f), glm::vec3(0.0f), c->radius);
+        }
+        auto boxes = em.CreateQuery<BoxCollider2D, Transform>();
+        for (auto [e, c, t] : boxes) {
+            const glm::vec3 p = t->getPosition();
+            fn(e, static_cast<ICollider*>(c), int(COLLIDER_BOX_2D),
+               glm::vec3(p.x + c->offset.x, p.y + c->offset.y, 0.0f), glm::vec3(c->size, 0.0f), 0.0f);
+        }
+    }
+    else {
+        auto spheres = em.CreateQuery<SphereCollider3D, Transform>();
+        for (auto [e, c, t] : spheres) {
+            fn(e, static_cast<ICollider*>(c), int(COLLIDER_SPHERE_3D),
+               t->getPosition() + c->offset, glm::vec3(0.0f), c->radius);
+        }
+        auto boxes = em.CreateQuery<BoxCollider3D, Transform>();
+        for (auto [e, c, t] : boxes) {
+            fn(e, static_cast<ICollider*>(c), int(COLLIDER_BOX_3D),
+               t->getPosition() + c->offset, c->size, 0.0f);
+        }
+    }
+}
+
+bool IsRound(int type) { return type == COLLIDER_CIRCLE_2D || type == COLLIDER_SPHERE_3D; }
+
+// Ray (normalized dir) against a sphere, or a circle when everything has z = 0. t = 0 with a zero normal when it
+// starts inside.
+bool RayRound(const glm::vec3& o, const glm::vec3& d, const glm::vec3& c, float r, float& t, glm::vec3& n) {
+    const glm::vec3 oc = o - c;
+    const float cc = glm::dot(oc, oc) - r * r;
+    if (cc <= 0.0f) { t = 0.0f; n = glm::vec3(0.0f); return true; }
+    const float b = glm::dot(oc, d);
+    if (b > 0.0f) return false;                 // outside and pointing away
+    const float disc = b * b - cc;
+    if (disc < 0.0f) return false;
+    t = -b - std::sqrt(disc);
+    if (t < 0.0f) t = 0.0f;
+    n = (o + d * t - c) / r;
+    return true;
+}
+
+// Ray (normalized dir) against an axis-aligned box, on the first `dims` axes. Slab method; the entry axis gives the normal.
+bool RayBox(const glm::vec3& o, const glm::vec3& d, const glm::vec3& c, const glm::vec3& h, int dims,
+            float& t, glm::vec3& n) {
+    float tEnter = 0.0f, tExit = std::numeric_limits<float>::max();
+    int enterAxis = -1;
+    float enterSign = 0.0f;
+    for (int i = 0; i < dims; i++) {
+        const float mn = c[i] - h[i], mx = c[i] + h[i];
+        if (std::abs(d[i]) < 1e-8f) {
+            if (o[i] < mn || o[i] > mx) return false;
+            continue;
+        }
+        const float inv = 1.0f / d[i];
+        float t1 = (mn - o[i]) * inv, t2 = (mx - o[i]) * inv;
+        float sign = -1.0f;                     // entering through the min face: normal points to -axis
+        if (t1 > t2) { std::swap(t1, t2); sign = 1.0f; }
+        if (t1 > tEnter) { tEnter = t1; enterAxis = i; enterSign = sign; }
+        tExit = std::min(tExit, t2);
+        if (tEnter > tExit) return false;
+    }
+    t = tEnter;
+    n = glm::vec3(0.0f);
+    if (enterAxis >= 0) n[enterAxis] = enterSign;   // no entry axis: the origin was inside, zero normal
+    return true;
+}
+
+bool OverlapRound(const glm::vec3& center, float radius, int type, const glm::vec3& c, const glm::vec3& h, float r,
+                  int dims) {
+    if (IsRound(type)) {
+        glm::vec3 delta = center - c;
+        if (dims == 2) delta.z = 0.0f;
+        const float rs = radius + r;
+        return glm::dot(delta, delta) < rs * rs;
+    }
+    glm::vec3 closest = center;
+    for (int i = 0; i < dims; i++) closest[i] = std::clamp(center[i], c[i] - h[i], c[i] + h[i]);
+    glm::vec3 delta = center - closest;
+    if (dims == 2) delta.z = 0.0f;
+    return glm::dot(delta, delta) < radius * radius;
+}
+
+} // namespace
+
+void CollisionSystem::RecordHistory(EntityManager& entityManager, int stateFrame) {
+    std::vector<LagCompensation::ColliderPose> poses;
+    auto add = [&](Entity e, ICollider* col, int type, const glm::vec3& center, const glm::vec3& half, float radius) {
+        if (!col->isEnabled || !col->lagCompensated) return;
+        poses.push_back({ e, type, center, half, radius });
+    };
+    ForEachCollider(entityManager, false, add);
+    ForEachCollider(entityManager, true, add);
+    std::sort(poses.begin(), poses.end(),
+        [](const LagCompensation::ColliderPose& a, const LagCompensation::ColliderPose& b) { return a.entity < b.entity; });
+    history.Record(stateFrame, std::move(poses));
+}
+
+void CollisionSystem::GatherQueryShapes(EntityManager& entityManager, bool want3D, CollisionLayer layerMask,
+                                        Entity ignore, int viewTime) {
+    queryShapes.clear();
+    ForEachCollider(entityManager, want3D,
+        [&](Entity e, ICollider* col, int type, const glm::vec3& center, const glm::vec3& half, float radius) {
+            if (!col->isEnabled || e == ignore || !LayerInMask(col->layer, layerMask)) return;
+            QueryShape s{ e, type, center, half, radius };
+            if (col->lagCompensated && viewTime != VIEW_TIME_UNKNOWN) {
+                LagCompensation::ColliderPose past;
+                switch (history.Sample(e, viewTime, past)) {
+                case LagCompensation::SampleResult::Found:
+                    if (past.type == type) { s.center = past.center; s.halfExtents = past.halfExtents; s.radius = past.radius; }
+                    break;
+                case LagCompensation::SampleResult::NotPresent:
+                    return;   // didn't exist (as a compensated collider) when the player looked
+                case LagCompensation::SampleResult::NoHistory:
+                    break;    // live pose
+                }
+            }
+            queryShapes.push_back(s);
+        });
+}
+
+bool CollisionSystem::Raycast2D(EntityManager& entityManager, const glm::vec2& origin, const glm::vec2& direction,
+                                float maxDistance, RaycastHit& hit, CollisionLayer layerMask, Entity ignore,
+                                int viewTime) {
+    const float len = glm::length(direction);
+    if (len < 1e-8f || maxDistance <= 0.0f) return false;
+    const glm::vec3 o(origin, 0.0f), d(direction / len, 0.0f);
+
+    GatherQueryShapes(entityManager, false, layerMask, ignore, viewTime);
+    bool found = false;
+    for (const QueryShape& s : queryShapes) {
+        float t; glm::vec3 n;
+        const bool ok = IsRound(s.type) ? RayRound(o, d, glm::vec3(s.center.x, s.center.y, 0.0f), s.radius, t, n)
+                                        : RayBox(o, d, s.center, s.halfExtents, 2, t, n);
+        if (!ok || t > maxDistance) continue;
+        if (!found || t < hit.distance || (t == hit.distance && s.entity < hit.entity)) {
+            hit.entity = s.entity;
+            hit.distance = t;
+            hit.point = o + d * t;
+            hit.normal = n;
+            found = true;
+        }
+    }
+    return found;
+}
+
+bool CollisionSystem::Raycast3D(EntityManager& entityManager, const glm::vec3& origin, const glm::vec3& direction,
+                                float maxDistance, RaycastHit& hit, CollisionLayer layerMask, Entity ignore,
+                                int viewTime) {
+    const float len = glm::length(direction);
+    if (len < 1e-8f || maxDistance <= 0.0f) return false;
+    const glm::vec3 d = direction / len;
+
+    GatherQueryShapes(entityManager, true, layerMask, ignore, viewTime);
+    bool found = false;
+    for (const QueryShape& s : queryShapes) {
+        float t; glm::vec3 n;
+        const bool ok = IsRound(s.type) ? RayRound(origin, d, s.center, s.radius, t, n)
+                                        : RayBox(origin, d, s.center, s.halfExtents, 3, t, n);
+        if (!ok || t > maxDistance) continue;
+        if (!found || t < hit.distance || (t == hit.distance && s.entity < hit.entity)) {
+            hit.entity = s.entity;
+            hit.distance = t;
+            hit.point = origin + d * t;
+            hit.normal = n;
+            found = true;
+        }
+    }
+    return found;
+}
+
+std::vector<Entity> CollisionSystem::OverlapCircle2D(EntityManager& entityManager, const glm::vec2& center,
+                                                     float radius, CollisionLayer layerMask, Entity ignore,
+                                                     int viewTime) {
+    std::vector<Entity> result;
+    GatherQueryShapes(entityManager, false, layerMask, ignore, viewTime);
+    const glm::vec3 c(center, 0.0f);
+    for (const QueryShape& s : queryShapes)
+        if (OverlapRound(c, radius, s.type, s.center, s.halfExtents, s.radius, 2)) result.push_back(s.entity);
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
+std::vector<Entity> CollisionSystem::OverlapSphere3D(EntityManager& entityManager, const glm::vec3& center,
+                                                     float radius, CollisionLayer layerMask, Entity ignore,
+                                                     int viewTime) {
+    std::vector<Entity> result;
+    GatherQueryShapes(entityManager, true, layerMask, ignore, viewTime);
+    for (const QueryShape& s : queryShapes)
+        if (OverlapRound(center, radius, s.type, s.center, s.halfExtents, s.radius, 3)) result.push_back(s.entity);
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
 }

@@ -24,7 +24,7 @@ namespace FrameUniforms
         int32_t lightCount;       int32_t shadowRes;       int32_t dirShadowRes;    int32_t ssaoScale;
         glm::ivec4 shadowSamples;
         int32_t lightGridEnabled; int32_t lightGridTilesX; int32_t envEnabled;      int32_t envProbeCount;
-        float envMaxLod;          float envIntensity;      int32_t envDebugView;    int32_t pad0;
+        float envMaxLod;          float envIntensity;      int32_t envDebugView;    float envSkyStandIn;
     };
     static_assert(sizeof(Block) == 80, "FrameUniforms::Block must match the std140 layout of EngineFrame");
 
@@ -37,7 +37,7 @@ layout(std140, binding = 3) uniform EngineFrame {
     int   uLightCount;       int uShadowRes;        int uDirShadowRes;   int uSSAOScale;
     ivec4 uShadowSamples;    // PCSS taps: x/y point blocker search / PCF, z/w directional (shadow filter quality)
     int   uLightGridEnabled; int uLightGridTilesX;  int uEnvEnabled;     int uEnvProbeCount;
-    float uEnvMaxLod;        float uEnvIntensity;   int uEnvDebugView;   int uEngineFramePad0;
+    float uEnvMaxLod;        float uEnvIntensity;   int uEnvDebugView;   float uEnvSkyStandIn;   // see env_lighting.glsl
 };
 #endif
 )GLSL";

@@ -427,6 +427,49 @@ public:
             };
     }
 
+    // Rebuilds a loaded asset in place from its bin bytes, e.g. after a setting read at load time changed (texture base
+    // mip, anisotropy). The handle must stay valid for its copies: `reload` updates what the handle names (same GL ids),
+    // it doesn't make new ones. Returns false when it couldn't (the asset keeps its old contents).
+    template<typename Handle>
+    void registerReloader(std::function<bool(Handle&, const uint8_t*, size_t)> reload)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        reloaders[typeid(Handle)] = [reload](std::any& handle, const uint8_t* data, size_t size) {
+            Handle* h = std::any_cast<Handle>(&handle);
+            return h && reload(*h, data, size);
+            };
+    }
+
+    // Every loaded asset of this type whose bin is still loaded goes through its reloader. Render thread for GL types.
+    // Returns how many were reloaded.
+    template<typename Handle>
+    size_t reloadLoaded()
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        auto reloaderIt = reloaders.find(typeid(Handle));
+        if (reloaderIt == reloaders.end()) return 0;
+
+        size_t reloaded = 0;
+        for (auto& [id, entry] : assets[typeid(Handle)]) {
+            auto itIndex = assetIndex.find(id);
+            if (itIndex == assetIndex.end()) continue;
+            const AssetLocation& loc = itIndex->second;
+            if (loc.binId >= bins.size() || bins[loc.binId].data.empty()) continue;
+            const BinData& bin = bins[loc.binId];
+            const uint64_t available = bin.data.size() - bin.dataOffset;
+            if (loc.offset > available || loc.size > available - loc.offset) continue;
+
+            std::vector<uint8_t> raw;
+            if (!decompress(bin.data.data() + bin.dataOffset + loc.offset, static_cast<size_t>(loc.size),
+                    static_cast<size_t>(loc.rawSize), raw)) {
+                Debug::Error("AssetManager") << "Reload: Zstd decompression failed in bin: " << bin.name << "\n";
+                continue;
+            }
+            if (reloaderIt->second(entry.handle, raw.data(), raw.size())) ++reloaded;
+        }
+        return reloaded;
+    }
+
     // Starts the CPU half of these assets (registerTwoPhaseType types only) on one worker thread, in order, so a later
     // loadAsset on the render thread only has to upload. Assets already loaded or prefetching are skipped; their bin
     // must be loaded. Returns how many were queued.
@@ -650,6 +693,8 @@ private:
     // registerTwoPhaseType: the CPU half (on decompressed bytes) and the finishing half, per type.
     std::unordered_map<std::type_index, std::function<std::any(const uint8_t*, size_t)>> rawPreparers;
     std::unordered_map<std::type_index, std::function<std::any(std::any&)>> finishers;
+    // registerReloader: in-place rebuild of a loaded handle from its decompressed bytes, per type.
+    std::unordered_map<std::type_index, std::function<bool(std::any&, const uint8_t*, size_t)>> reloaders;
 
     struct PendingKeyHash {
         size_t operator()(const std::pair<std::type_index, AssetID>& k) const {

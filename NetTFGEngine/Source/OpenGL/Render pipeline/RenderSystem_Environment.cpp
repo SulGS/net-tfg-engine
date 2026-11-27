@@ -530,6 +530,15 @@ void RenderSystem::EnvironmentPass(EntityManager& em, EntityManager::Query<MeshC
 
     struct ProbeRef { Entity entity; ReflectionProbeComponent* probe; glm::vec3 pos; };
     std::vector<ProbeRef> probes;
+    // Sky-only quality: the probes' boxes without captures, as stand-ins (see EnvLighting.hpp).
+    std::vector<ReflectionProbeComponent*> standIns;
+    if (!rs.getEnvProbesEnabled()) {
+        auto probeQuery = em.CreateQuery<ReflectionProbeComponent, Transform>();
+        for (auto [entity, probe, xf] : probeQuery) {
+            if ((int)standIns.size() >= EnvLighting::kMaxProbes) break;
+            standIns.push_back(probe);
+        }
+    }
     if (rs.getEnvProbesEnabled()) {
         auto probeQuery = em.CreateQuery<ReflectionProbeComponent, Transform>();
         for (auto [entity, probe, xf] : probeQuery) {
@@ -679,11 +688,26 @@ void RenderSystem::EnvironmentPass(EntityManager& em, EntityManager::Query<MeshC
     }
     m_envProbeCount = (int)probes.size();
 
+    // Stand-ins after the sky (no layers of their own: the maps only have the sky's). Inside-out boxes for nothing
+    // else, so EnvProbeWeight still works; center.w = -1 marks them.
+    if (!standIns.empty()) {
+        m_envProbeData.resize(1 + standIns.size());
+        for (size_t i = 0; i < standIns.size(); ++i) {
+            const ReflectionProbeComponent& probe = *standIns[i];
+            GPUEnvProbe& g = m_envProbeData[i + 1];
+            g = GPUEnvProbe{};
+            g.boxMin = glm::vec4(glm::min(probe.boxMin, probe.boxMax), std::max(probe.blendDistance, 1e-3f));
+            g.boxMax = glm::vec4(glm::max(probe.boxMin, probe.boxMax), 0.0f);
+            g.center = glm::vec4(0.0f, 0.0f, 0.0f, -1.0f);
+        }
+        m_envProbeCount = (int)standIns.size();
+    }
+
     if (captured > 0)
         Debug::Info("RenderSystem") << "Captured " << captured << " reflection probe(s)\n";
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_envProbeSSBO);
-    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, layers * sizeof(GPUEnvProbe), m_envProbeData.data());
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (1 + m_envProbeCount) * sizeof(GPUEnvProbe), m_envProbeData.data());
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1176,4 +1200,14 @@ void RenderSystem::ReleasePendingSH()
         if (p.pbo) glDeleteBuffers(1, &p.pbo);
     }
     m_envPendingSH.clear();
+}
+
+bool RenderSystem::IsEnvironmentSettled() const
+{
+    if (needsReinit) return false;
+    if (m_envCapLayer >= 0 || !m_envPendingSH.empty()) return false;
+    const size_t probes = std::min(static_cast<size_t>(m_envProbeCount) + 1, m_envProbeDirty.size());
+    for (size_t i = 1; i < probes; ++i)
+        if (m_envProbeDirty[i] || !m_envProbeReady[i]) return false;
+    return true;
 }

@@ -350,7 +350,27 @@ public:
         std::ifstream f(settingsPath());
         if (!f.is_open())
             return false;
+        return readSettings(f);
+    }
 
+    // Every setting as text, the render_settings.cfg format (debug F7 puts them back after its preset sweep).
+    std::string snapshot() const
+    {
+        std::ostringstream o;
+        o.precision(9);
+        writeSettings(o);
+        return o.str();
+    }
+    // Back to a snapshot(). Same rules as loadSettings: nothing applied if it doesn't parse.
+    bool restoreSnapshot(const std::string& text)
+    {
+        std::istringstream i(text);
+        return readSettings(i);
+    }
+
+    // loadSettings / restoreSnapshot body: `key value` pairs, validated as a whole before anything is applied.
+    bool readSettings(std::istream& f)
+    {
         // Phase 1 — read and validate the whole file before applying anything, so a file that turns to garbage halfway doesn't leave a mix of saved and preset values.
         std::vector<std::pair<std::string, double>> entries;
 
@@ -488,7 +508,14 @@ public:
         std::ofstream f(settingsPath());
         if (!f.is_open())
             return false;
+        writeSettings(f);
+        f.flush();
+        return f.good();
+    }
 
+    // saveSettings / snapshot body.
+    void writeSettings(std::ostream& f) const
+    {
         // preset first: on load it is applied before everything else, and the
         // remaining keys override it field by field.
         f << "preset " << static_cast<int>(m_preset) << "\n";
@@ -563,9 +590,6 @@ public:
         f << "motionBlur " << (m_motionBlurEnabled ? 1 : 0) << "\n";
         f << "motionBlurStrength " << m_motionBlurStrength << "\n";
         f << "motionBlurSamples " << m_motionBlurSamples << "\n";
-
-        f.flush();
-        return f.good();
     }
 
     void savePreset() const
@@ -750,9 +774,7 @@ private:
             m_dirShadowRes = 256;
             m_dirShadowDetail = 0;
             m_shadowFilterQuality = 0;
-            m_exposure = 1.0f;
-            m_filmicEnabled = false;
-            m_gamma = 2.2f;
+            applyToneDefaults();
             m_bloomEnabled = false;
             m_fxaaEnabled = false;
             m_ssaoEnabled = false;
@@ -777,9 +799,7 @@ private:
             m_dirShadowRes = 512;
             m_dirShadowDetail = 1;
             m_shadowFilterQuality = 1;
-            m_exposure = 1.0f;
-            m_filmicEnabled = false;
-            m_gamma = 2.2f;
+            applyToneDefaults();
             m_bloomEnabled = false;
             m_fxaaEnabled = true;
             m_ssaoEnabled = false;
@@ -804,19 +824,10 @@ private:
             m_dirShadowRes = 1024;
             m_dirShadowDetail = 2;
             m_shadowFilterQuality = 2;
-            m_exposure = 1.0f;
-            m_filmicEnabled = true;
-            m_filmicShoulder = 0.22f;
-            m_filmicLinearStrength = 0.30f;
-            m_filmicLinearAngle = 0.10f;
-            m_filmicToeStrength = 0.20f;
-            m_filmicToeNumerator = 0.01f;
-            m_filmicToeDenominator = 0.30f;
-            m_filmicLinearWhite = 11.2f;
-            m_gamma = 2.2f;
+            applyToneDefaults();
             m_bloomEnabled = true;
             m_bloomThreshold = 0.65f;
-            m_bloomStrength = 0.5f;
+            m_bloomStrength = 0.25f;
             m_bloomPasses = 3;
             m_fxaaEnabled = true;
             m_ssaoEnabled = true;
@@ -841,16 +852,7 @@ private:
             m_dirShadowRes = 2048;
             m_dirShadowDetail = 3;
             m_shadowFilterQuality = 3;
-            m_exposure = 1.0f;
-            m_filmicEnabled = true;
-            m_filmicShoulder = 0.22f;
-            m_filmicLinearStrength = 0.30f;
-            m_filmicLinearAngle = 0.10f;
-            m_filmicToeStrength = 0.20f;
-            m_filmicToeNumerator = 0.01f;
-            m_filmicToeDenominator = 0.30f;
-            m_filmicLinearWhite = 11.2f;
-            m_gamma = 2.2f;
+            applyToneDefaults();
             m_bloomEnabled = true;
             m_bloomThreshold = 0.65f;
             m_bloomStrength = 0.25f;
@@ -878,16 +880,7 @@ private:
             m_dirShadowRes = 4096;
             m_dirShadowDetail = 4;
             m_shadowFilterQuality = 4;
-            m_exposure = 1.2f;
-            m_filmicEnabled = true;
-            m_filmicShoulder = 0.22f;
-            m_filmicLinearStrength = 0.30f;
-            m_filmicLinearAngle = 0.10f;
-            m_filmicToeStrength = 0.20f;
-            m_filmicToeNumerator = 0.01f;
-            m_filmicToeDenominator = 0.30f;
-            m_filmicLinearWhite = 11.2f;
-            m_gamma = 2.2f;
+            applyToneDefaults();
             m_bloomEnabled = true;
             m_bloomThreshold = 0.65f;
             m_bloomStrength = 0.25f;
@@ -899,6 +892,23 @@ private:
             applyEnvDefaults(4);
             break;
         }
+    }
+
+    // Tone mapping is the same in every preset (2026-11-21): it decides how the scene looks, not how much it costs (one
+    // curve per pixel), so a preset change must not make the image darker or brighter. Before, VeryLow/Low used Reinhard
+    // (much lighter shadows and midtones than this filmic curve) and Ultra had exposure 1.2.
+    void applyToneDefaults()
+    {
+        m_exposure = 1.0f;
+        m_gamma = 2.2f;
+        m_filmicEnabled = true;
+        m_filmicShoulder = 0.22f;
+        m_filmicLinearStrength = 0.30f;
+        m_filmicLinearAngle = 0.10f;
+        m_filmicToeStrength = 0.20f;
+        m_filmicToeNumerator = 0.01f;
+        m_filmicToeDenominator = 0.30f;
+        m_filmicLinearWhite = 11.2f;
     }
 
     // Screen-space resolution divisors: only 1, 2 or 4 (anything in between snaps down).
