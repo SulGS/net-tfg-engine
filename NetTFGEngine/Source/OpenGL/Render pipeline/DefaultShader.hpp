@@ -8,12 +8,15 @@
 #include "LightGrid.hpp"
 #include "FrameUniforms.hpp"
 #include "InstancedVariant.hpp"
+#include "MaterialFactors.hpp"
 
 namespace DefaultShader
 {
     // The "engine/" prefix keeps these apart from game asset names.
     inline constexpr const char* VertexKey = "engine/ggx.vert";
     inline constexpr const char* FragmentKey = "engine/ggx.frag";
+    // Same shader with ALPHA_MASK defined: alpha-tested (glTF MASK) submeshes discard. See Mesh::DefaultMaterial.
+    inline constexpr const char* MaskedFragmentKey = "engine/ggx_masked.frag";
 
     inline constexpr const char* VertexSource = R"GLSL(#version 430 core
 
@@ -136,6 +139,9 @@ layout(std140, binding = 2) uniform DirLightBlock {
 // Forward+ tile light lists (LightGrid.hpp).
 #include "engine/light_grid.glsl"
 
+// glTF factors and alpha mode of the submesh being drawn (MaterialFactors.hpp, UBO binding 5).
+#include "engine/material_factors.glsl"
+
 // -------------------------------------------------------
 // Constants
 // -------------------------------------------------------
@@ -148,6 +154,7 @@ vec3 SampleNormal()
 {
     vec3 n = texture(uNormalTex, vUV).rgb;
     n      = n * 2.0 - 1.0;
+    n.xy  *= uEmissiveFactor.w;   // normalTexture.scale (glTF): scales the XY of the tangent-space normal
 
     vec3 T = normalize(vT);
     vec3 B = normalize(vB);
@@ -179,9 +186,29 @@ vec3 F_Schlick(float VdotH, vec3 F0)
     return F0 + (1.0 - F0) * pow(clamp(1.0 - VdotH, 0.0, 1.0), 5.0);
 }
 
+float F_Schlick90(float u, float f90)
+{
+    float m = clamp(1.0 - u, 0.0, 1.0);
+    float m2 = m * m;
+    return 1.0 + (f90 - 1.0) * (m2 * m2 * m);
+}
+
+// Burley / Disney diffuse (Burley 2012), in Filament's form: Lambert scaled by a Fresnel-like factor on each side
+// that brightens rough surfaces at grazing angles (retro-reflection) and darkens smooth ones. It replaces the
+// (1 - F) weighting: its own Schlick terms already model the light lost to the specular at the interface.
+// perceptualRoughness = sqrt(alpha), the artist-facing roughness Disney defines FD90 with.
+float Fd_Burley(float NdotV, float NdotL, float LdotH, float perceptualRoughness)
+{
+    float f90   = 0.5 + 2.0 * perceptualRoughness * LdotH * LdotH;
+    float light = F_Schlick90(NdotL, f90);
+    float view  = F_Schlick90(NdotV, f90);
+    return light * view * (1.0 / PI);
+}
+
+// energyComp: multiple-scattering compensation of the specular (see main), 1 + F0 * (1 / Ess - 1).
 vec3 CookTorranceBRDF(vec3 N, vec3 V, vec3 L,
                       vec3 albedo, vec3 F0,
-                      float alpha, float metallic)
+                      float alpha, float metallic, vec3 energyComp)
 {
     vec3  H     = normalize(V + L);
     float NdotV = max(abs(dot(N, V)), 1e-5);
@@ -192,10 +219,10 @@ vec3 CookTorranceBRDF(vec3 N, vec3 V, vec3 L,
     float D   = D_GGX(NdotH, alpha);
     float Vis = V_SmithGGXCorrelated(NdotV, NdotL, alpha);
     vec3  F   = F_Schlick(VdotH, F0);
-    vec3  spec = D * Vis * F;
+    vec3  spec = D * Vis * F * energyComp;
 
-    vec3 kD   = (vec3(1.0) - F) * (1.0 - metallic);
-    vec3 diff = kD * albedo / PI;
+    float LdotH = VdotH; // H bisects V and L
+    vec3 diff = albedo * (1.0 - metallic) * Fd_Burley(NdotV, NdotL, LdotH, sqrt(alpha));
 
     return (diff + spec) * NdotL;
 }
@@ -430,15 +457,19 @@ float DirShadow()
 // -------------------------------------------------------
 // Point light accumulation
 // -------------------------------------------------------
+// Direct light takes no ambient occlusion (material AO, SSAO): it is occlusion of the AMBIENT light, the direct one has
+// its shadows. Multiplying it in darkened lit crevices and smeared the SSAO over well-lit areas.
 vec3 CalcPointLights(vec3 N, vec3 V,
                      vec3 albedo, vec3 F0,
-                     float alpha, float metallic, float ao)
+                     float alpha, float metallic, vec3 energyComp)
 {
     vec3 result = vec3(0.0);
 
-    // Forward+: only the lights the tile's culling kept (all of them when the grid is off). See LightGrid.hpp.
-    int gridBase;
-    int lightN = LightGridBegin(uLightCount, gridBase);
+    // Forward+: only the lights the tile's culling kept (all of them when the grid is off). See LightGrid.hpp. A BLEND
+    // surface visits every light: the tile lists are cut to the depth range of the opaque GBuffer, and a transparent
+    // surface in front of it can be outside that range.
+    int gridBase = -1;
+    int lightN = (uAlphaMode == 2) ? uLightCount : LightGridBegin(uLightCount, gridBase);
     for (int k = 0; k < lightN; k++)
     {
         int i = LightGridLight(gridBase, k);
@@ -452,8 +483,11 @@ vec3 CalcPointLights(vec3 N, vec3 V,
         vec3  L     = lVec / dist;
         float NdotL = clamp(dot(N, L), 0.0, 1.0);
 
+        // Inverse square, windowed to reach 0 at the radius: (1 - (d/r)^4)^2 (Karis 2013, UE4 / Frostbite), which
+        // keeps the inverse square almost untouched until close to the radius.
         float atten = l.colorIntensity.a / max(dist * dist, 0.0001);
-        float w     = max(0.0, 1.0 - (dist / rad) * (dist / rad));
+        float d2    = (dist / rad) * (dist / rad);
+        float w     = max(0.0, 1.0 - d2 * d2);
         atten *= w * w;
 
         // Adds nothing (facing away, or no light reaching): skip the shadow lookup, which for a PCSS light is up
@@ -463,8 +497,8 @@ vec3 CalcPointLights(vec3 N, vec3 V,
         vec3  Li     = l.colorIntensity.rgb * atten;
         float shadow = GetShadowFactor(i, l.posRadius.xyz);
 
-        vec3 brdf = CookTorranceBRDF(N, V, L, albedo, F0, alpha, metallic);
-        result += brdf * Li * shadow * ao;
+        vec3 brdf = CookTorranceBRDF(N, V, L, albedo, F0, alpha, metallic, energyComp);
+        result += brdf * Li * shadow;
     }
 
     return result;
@@ -475,7 +509,7 @@ vec3 CalcPointLights(vec3 N, vec3 V,
 // -------------------------------------------------------
 vec3 CalcDirLight(vec3 N, vec3 V,
                   vec3 albedo, vec3 F0,
-                  float alpha, float metallic, float ao)
+                  float alpha, float metallic, vec3 energyComp)
 {
     if (uDirLightColorEnabled.a < 0.5)
         return vec3(0.0);
@@ -483,12 +517,16 @@ vec3 CalcDirLight(vec3 N, vec3 V,
     vec3  L     = normalize(-uDirLightDirIntensity.xyz);
     float NdotL = clamp(dot(N, L), 0.0, 1.0);
 
+    // Facing away: the BRDF is scaled by NdotL, so this adds nothing. Skips the cascade PCSS (up to 16 + 24 taps).
+    if (NdotL <= 0.0)
+        return vec3(0.0);
+
     vec3 Li = uDirLightColorEnabled.rgb * uDirLightDirIntensity.w;
 
     float shadow = DirShadow();
 
-    vec3 brdf = CookTorranceBRDF(N, V, L, albedo, F0, alpha, metallic);
-    return brdf * Li * shadow * ao;
+    vec3 brdf = CookTorranceBRDF(N, V, L, albedo, F0, alpha, metallic, energyComp);
+    return brdf * Li * shadow;
 }
 
 // -------------------------------------------------------
@@ -496,18 +534,27 @@ vec3 CalcDirLight(vec3 N, vec3 V,
 // -------------------------------------------------------
 void main()
 {
-    vec3  albedo              = texture(uAlbedoTex,    vUV).rgb;
-    vec2  mr                  = texture(uMRTex,        vUV).gb;
+    // glTF: every map times its factor (MaterialFactors.hpp); a missing map is bound as white.
+    vec4  baseColor = texture(uAlbedoTex, vUV) * uBaseColorFactor;
+#ifdef ALPHA_MASK
+    // MASK. Only in the masked build (MaskedFragmentKey, for meshes with a MASK submesh): a discard anywhere in the
+    // shader can turn off early depth testing on some GPUs, and the depth-reuse shading of every other mesh relies on it.
+    if (uAlphaMode == 1 && baseColor.a < uAlphaCutoff) discard;
+#endif
+
+    vec3  albedo              = baseColor.rgb;
+    vec2  mr                  = texture(uMRTex,        vUV).gb * vec2(uRoughnessFactor, uMetallicFactor);
     // 0.089 = Filament's minimum for half-float targets: below it D_GGX alone passes ~20k and a lit mirror-like
     // metal overflows the RGBA16F HDR buffer to inf (-> NaN/black after tonemap, spread by bloom and SSR mips).
     // The GBuffer keeps the true roughness, so SSR reflections stay sharp.
     float perceptualRoughness = clamp(mr.x, 0.089, 1.0);
     float metallic            = clamp(mr.y, 0.0,   1.0);
-    float ao                  = texture(uOcclusionTex, vUV).r;
-          ao                  = (ao < 0.001) ? 1.0 : ao;
-          // Reduced texel p holds full pixel s*p: bilinear upscale aligned to that.
-          ao                 *= texture(uSSAOTex, ((gl_FragCoord.xy - 0.5) / float(max(uSSAOScale, 1)) + 0.5)
-                                                  / vec2(textureSize(uSSAOTex, 0))).r;
+    float ao                  = 1.0 + uOcclusionStrength * (texture(uOcclusionTex, vUV).r - 1.0);
+    // Screen-space AO: reduced texel p holds full pixel s*p, bilinear upscale aligned to that. Not on a BLEND surface:
+    // the SSAO texture holds the occlusion of the opaque surface behind it.
+    if (uAlphaMode != 2)
+        ao *= texture(uSSAOTex, ((gl_FragCoord.xy - 0.5) / float(max(uSSAOScale, 1)) + 0.5)
+                                / vec2(textureSize(uSSAOTex, 0))).r;
 
     float alpha = perceptualRoughness * perceptualRoughness;
 
@@ -515,21 +562,30 @@ void main()
     vec3 V  = normalize(uCameraPos - vWorldPos);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
-    vec3 color = CalcPointLights(N, V, albedo, F0, alpha, metallic, ao)
-               + CalcDirLight   (N, V, albedo, F0, alpha, metallic, ao);
+    // Multiple-scattering energy compensation of the direct specular (Fdez-Aguera 2019, Filament): single-scatter GGX
+    // loses the light that bounces more than once between microfacets, so rough metals came out darker under the
+    // lights than under the environment, which already compensates (EnvLighting.hpp). Ess = A + B of the split-sum
+    // LUT, the single-scatter albedo for F0 = 1. Without the LUT (it reads 0) no compensation.
+    vec2  dfg = texture(uEnvBrdfLUT, vec2(max(abs(dot(N, V)), 1e-4), perceptualRoughness)).rg;
+    float Ess = dfg.x + dfg.y;
+    vec3  energyComp = (Ess > 1e-3) ? 1.0 + F0 * (1.0 / Ess - 1.0) : vec3(1.0);
+
+    vec3 color = CalcPointLights(N, V, albedo, F0, alpha, metallic, energyComp)
+               + CalcDirLight   (N, V, albedo, F0, alpha, metallic, energyComp);
 
     // Ambient + reflections: what a metal shows wherever no light's highlight lands (with SSR on, its hits replace
     // this share; the GBuffer flags it, see GBufferPass). The unclamped roughness: the 0.089 floor only protects the
-    // analytic highlight, the prefiltered map can't overflow.
+    // analytic highlight, the prefiltered map can't overflow. The AO applies here only.
     vec3 env = EnvLighting(vWorldPos, N, normalize(vN), V, albedo, F0, clamp(mr.x, 0.0, 1.0), metallic, ao);
     color += env;
 
-    color += texture(uEmissiveTex, vUV).rgb;
+    color += texture(uEmissiveTex, vUV).rgb * uEmissiveFactor.rgb;
     if (uEnvDebugView == 1) color = env;
 
     // Last line of defence against inf in the RGBA16F target (max 65504): a light right next to a smooth metal can
-    // still get there. Normal values are far below this, so it changes nothing else.
-    FragColor = vec4(min(color, vec3(60000.0)), 1.0);
+    // still get there. Normal values are far below this, so it changes nothing else. Alpha: the coverage a BLEND
+    // surface is composited with (TransparentPass), 1 otherwise.
+    FragColor = vec4(min(color, vec3(60000.0)), (uAlphaMode == 2) ? baseColor.a : 1.0);
 }
 )GLSL";
 
@@ -538,10 +594,16 @@ void main()
     {
         ShaderLoader::registerBuiltIn(VertexKey, VertexSource);
         ShaderLoader::registerBuiltIn(FragmentKey, FragmentSource);
+        // The define goes right after the #version line, which must stay first.
+        static const char kVersionLine[] = "#version 430 core";
+        const std::string masked = std::string(kVersionLine) + "\n#define ALPHA_MASK 1"
+            + (FragmentSource + (sizeof(kVersionLine) - 1));
+        ShaderLoader::registerBuiltIn(MaskedFragmentKey, masked.c_str());
         // Before any program is compiled: this one and the game's lit materials #include it.
         ShaderLoader::registerBuiltIn(FrameUniforms::IncludeKey, FrameUniforms::Source);
         ShaderLoader::registerBuiltIn(InstancedVariant::IncludeKey, InstancedVariant::Source);
         ShaderLoader::registerBuiltIn(EnvLighting::IncludeKey, EnvLighting::Source);
         ShaderLoader::registerBuiltIn(LightGrid::IncludeKey, LightGrid::Source);
+        ShaderLoader::registerBuiltIn(MaterialFactors::IncludeKey, MaterialFactors::Source);
     }
 }

@@ -12,10 +12,11 @@
 //   * a cube map ARRAY of prefiltered radiance: layer 0 = the sky (EnvironmentSkyComponent), layers 1..N = reflection
 //     probe captures (ReflectionProbeComponent). Mip m holds the radiance convolved with the GGX lobe of perceptual
 //     roughness m / (mips - 1), so a rough surface just reads a blurrier mip;
-//   * a 2D LUT of the GGX BRDF integrated over the hemisphere (scale A and bias B applied to F0) for (NdotV, roughness);
+//   * a 2D LUT of the GGX BRDF integrated over the hemisphere (scale A and bias B applied to F0) for (NdotV, roughness),
+//     plus the integrated Burley diffuse in its third channel (Frostbite's DFG LUT);
 //   * 9 spherical harmonics coefficients per layer for the diffuse irradiance (Ramamoorthi & Hanrahan 2001), already
 //     convolved with the cosine lobe and divided by pi: evaluating them gives the radiance a white Lambert surface
-//     reflects, so diffuse = albedo * SH(N).
+//     reflects, so a Lambert diffuse would be albedo * SH(N); the Burley one is that times LUT.b.
 //
 // Probes blend by how deep the point is inside their box (fading over blendDistance at the faces); what is left of
 // the weight goes to the sky.
@@ -41,7 +42,7 @@ namespace EnvLighting
     inline constexpr const char* Source = R"GLSL(
 // ---- Environment lighting (engine/env_lighting.glsl, see EnvLighting.hpp) ----
 uniform samplerCubeArray uEnvPrefiltered;  // unit 10 - prefiltered radiance, layer 0 = sky, 1..N = probes
-uniform sampler2D        uEnvBrdfLUT;      // unit 11 - RG = split-sum scale/bias for (NdotV, perceptual roughness)
+uniform sampler2D        uEnvBrdfLUT;      // unit 11 - RG = split-sum scale/bias, B = integrated Burley diffuse, for (NdotV, perceptual roughness)
 // uEnvEnabled (0: EnvLighting() returns black), uEnvProbeCount (probes after the sky), uEnvMaxLod (last mip =
 // perceptual roughness 1), uEnvIntensity (the "intensity" setting), uEnvDebugView (1: only the environment term):
 #include "engine/frame.glsl"
@@ -147,12 +148,15 @@ vec3 EnvLighting(vec3 P, vec3 N, vec3 Ng, vec3 V, vec3 albedo, vec3 F0,
 
     // Split sum + multiple-scattering energy compensation (Fdez-Agueera 2019): single-scatter GGX loses energy on
     // rough surfaces (rough metals came out too dark); the lost share comes back as an extra, irradiance-lit lobe.
-    vec2  ab     = texture(uEnvBrdfLUT, vec2(NdotV, rough)).rg;
+    vec3  dfg    = texture(uEnvBrdfLUT, vec2(NdotV, rough)).rgb;
+    vec2  ab     = dfg.rg;
     vec3  FssEss = F0 * ab.x + ab.y;
     float Ems    = 1.0 - (ab.x + ab.y);
     vec3  Favg   = F0 + (1.0 - F0) / 21.0;
     vec3  FmsEms = Ems * FssEss * Favg / (1.0 - Favg * Ems);
-    vec3  kD     = albedo * (1.0 - metallic) * max(1.0 - FssEss - FmsEms, vec3(0.0));
+    // Burley diffuse (Frostbite): the Lambert irradiance scaled by the hemisphere-integrated Burley term (LUT .b), the
+    // same diffuse as the direct lighting. Like there, no (1 - specular) weighting: Burley's Schlick terms model it.
+    vec3  kD     = albedo * (1.0 - metallic) * dfg.b;
 
     // Specular occlusion from the AO (Lagarde & de Rousiers 2014): cavities lose the reflection too, mostly at grazing
     // angles and on smooth surfaces. Horizon fade: a normal-mapped reflection pointing under the geometric surface

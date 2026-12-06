@@ -1,4 +1,5 @@
 ﻿#include "RenderSystem.hpp"
+#include "MaterialFactors.hpp"
 #include <cstdlib>
 #include "FSR_SDK/FSR1_GLSL.inl"
 #include "NIS_SDK/NIS_Config.h"
@@ -19,16 +20,19 @@ void RenderSystem::CompileShadowShader()
     if (amdLayer) vert += "#extension GL_AMD_vertex_shader_layer : require\n#define WRITE_LAYER 1\n";
     vert += R"GLSL(
         layout(location = 0)  in vec3 aPos;
+        layout(location = 2)  in vec2 aUV;
         layout(location = 8)  in mat4 iModel;     // InstancedVariant.hpp
         layout(location = 12) in vec4 iParams0;   // x = face 0..5, y = cube array layer
 
         uniform mat4 uLightSpaceMatrices[6];
 
         out vec3 vWorldPos;
+        out vec2 vUV;
 
         void main() {
             vec4 world  = iModel * vec4(aPos, 1.0);
             vWorldPos   = world.xyz;
+            vUV         = aUV;
             gl_Position = uLightSpaceMatrices[int(iParams0.x + 0.5)] * world;
         #ifdef WRITE_LAYER
             gl_Layer    = int(iParams0.y + 0.5);
@@ -36,19 +40,24 @@ void RenderSystem::CompileShadowShader()
         }
     )GLSL";
 
-    const char* frag = R"GLSL(
-        #version 430 core
+    // Alpha-tested (glTF MASK) submeshes discard by their albedo's alpha (unit 0, bound by Mesh for them only; the
+    // branch is uniform, so other casters never sample it). This shader writes gl_FragDepth, which already rules out
+    // early depth testing, so the discard costs the opaque casters nothing.
+    const std::string frag = std::string("#version 430 core\n") + MaterialFactors::Source + R"GLSL(
         in vec3 vWorldPos;
+        in vec2 vUV;
         uniform vec3  uLightPos;
         uniform float uFarPlane;
+        uniform sampler2D uAlbedoTex;
         void main() {
+            if (uAlphaMode == 1 && texture(uAlbedoTex, vUV).a * uBaseColorFactor.a < uAlphaCutoff) discard;
             gl_FragDepth = length(vWorldPos - uLightPos) / uFarPlane;
         }
     )GLSL";
 
     m_shadowShader = LinkProgram({
         CompileStage(GL_VERTEX_SHADER,   vert.c_str()),
-        CompileStage(GL_FRAGMENT_SHADER, frag)
+        CompileStage(GL_FRAGMENT_SHADER, frag.c_str())
         });
     Debug::Info("RenderSystem") << "Point shadows: " << (m_shadowLayerFromVS
         ? (arbLayer ? "layer from the vertex shader (ARB_shader_viewport_layer_array)"
@@ -95,6 +104,33 @@ void RenderSystem::CompileDirShadowShader()
     m_dirShadowShaderInstanced = LinkProgram({
         CompileStage(GL_VERTEX_SHADER,   vertInstanced),
         CompileStage(GL_FRAGMENT_SHADER, frag)
+        });
+
+    // Casters with an alpha-tested (glTF MASK) submesh, one by one: discard by the albedo's alpha (unit 0, bound by
+    // Mesh for those submeshes). Separate so the discard doesn't take early depth testing from every other caster.
+    const char* vertMasked = R"GLSL(
+        #version 430 core
+        layout(location = 0) in vec3 aPos;
+        layout(location = 2) in vec2 aUV;
+        uniform mat4 uModel;
+        uniform mat4 uLightSpaceMatrix;
+        out vec2 vUV;
+        void main()
+        {
+            vUV = aUV;
+            gl_Position = uLightSpaceMatrix * uModel * vec4(aPos, 1.0);
+        }
+    )GLSL";
+    const std::string fragMasked = std::string("#version 430 core\n") + MaterialFactors::Source + R"GLSL(
+        in vec2 vUV;
+        uniform sampler2D uAlbedoTex;
+        void main() {
+            if (uAlphaMode == 1 && texture(uAlbedoTex, vUV).a * uBaseColorFactor.a < uAlphaCutoff) discard;
+        }
+    )GLSL";
+    m_dirShadowShaderMasked = LinkProgram({
+        CompileStage(GL_VERTEX_SHADER,   vertMasked),
+        CompileStage(GL_FRAGMENT_SHADER, fragMasked.c_str())
         });
 }
 
@@ -876,8 +912,9 @@ void RenderSystem::CompileGBufferShader()
         }
     )GLSL";
 
-    const char* frag = R"GLSL(
-        #version 430 core
+    // The submesh's glTF factors (MaterialFactors.hpp, bound by Mesh per submesh), as the default shader applies them.
+    // ALPHA_MASK only in m_gbufferShaderMasked: a discard can turn off early depth testing (see DefaultShader.hpp).
+    const std::string fragBody = std::string(MaterialFactors::Source) + R"GLSL(
         in vec2 vUV;
         in mat3 vViewTBN;
         in vec4 vCurrClip;
@@ -896,10 +933,16 @@ void RenderSystem::CompileGBufferShader()
 
         void main()
         {
+            vec4 baseColor = texture(uAlbedoTex, vUV) * uBaseColorFactor;
+        #ifdef ALPHA_MASK
+            if (uAlphaMode == 1 && baseColor.a < uAlphaCutoff) discard;
+        #endif
+
             vec3 tangentN   = texture(uNormalTex, vUV).rgb * 2.0 - 1.0;
+            tangentN.xy    *= uEmissiveFactor.w;   // normalTexture.scale
             vec3 viewNormal = normalize(vViewTBN * tangentN);
 
-            vec2 mr = texture(uMRTex, vUV).gb;
+            vec2 mr = texture(uMRTex, vUV).gb * vec2(uRoughnessFactor, uMetallicFactor);
             float perceptualRoughness = clamp(mr.x, 0.045, 1.0);
             float metalness           = clamp(mr.y, 0.0,   1.0);
 
@@ -907,18 +950,28 @@ void RenderSystem::CompileGBufferShader()
             // g: the default material adds the environment map's reflection while shading when it is on, so SSR must
             // replace that share where it hits; off, SSR adds on top (GBufferVariant.hpp).
             FragMaterial        = vec4(metalness, uHasEnvReflection, 0.0, 1.0);
-            FragAlbedo          = vec4(texture(uAlbedoTex, vUV).rgb, 1.0);
+            FragAlbedo          = vec4(baseColor.rgb, 1.0);
             // UV-space displacement since last frame from the object's own movement (camera motion is added later
             // by reprojecting the depth, so static geometry needn't be tracked).
             FragObjectVelocity  = (vCurrClip.xy / vCurrClip.w - vPrevClip.xy / vPrevClip.w) * 0.5;
         }
     )GLSL";
+    const std::string fragSrc = "#version 430 core\n" + fragBody;
+    const std::string fragMaskedSrc = "#version 430 core\n#define ALPHA_MASK 1\n" + fragBody;
+    const char* frag = fragSrc.c_str();
 
     m_gbufferShader = LinkProgram({
         CompileStage(GL_VERTEX_SHADER,   vert),
         CompileStage(GL_FRAGMENT_SHADER, frag)
         });
     Material::ApplyEngineSamplerUnits(m_gbufferShader);   // uAlbedoTex/uNormalTex/uMRTex = units 0/1/2, set once
+
+    // Meshes with an alpha-tested (MASK) submesh: drawn one by one with this one (GBufferPass).
+    m_gbufferShaderMasked = LinkProgram({
+        CompileStage(GL_VERTEX_SHADER,   vert),
+        CompileStage(GL_FRAGMENT_SHADER, fragMaskedSrc.c_str())
+        });
+    Material::ApplyEngineSamplerUnits(m_gbufferShaderMasked);
 
     // Instanced batches of meshes that did not move since last frame (no object motion: vPrevClip = vCurrClip). The
     // normal matrix is built per vertex here instead of per mesh on the CPU.

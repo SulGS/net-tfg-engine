@@ -207,19 +207,21 @@ namespace {
         }
     }
 
-    // RG16F split-sum LUT as R = scale, G = bias, linear 0..1 (x = NdotV, y = roughness, origin bottom-left).
+    // RGBA16F LUT as R = split-sum scale, G = bias, B = integrated Burley diffuse / 2 (it runs past 1 on rough
+    // surfaces at grazing angles; Lambert = 1 shows as mid grey-blue 128), linear (x = NdotV, y = roughness, origin
+    // bottom-left).
     static void DumpBrdfLUT(GLuint tex, int size, const std::string& path)
     {
-        std::vector<float> pixels((size_t)size * size * 2);
+        std::vector<float> pixels((size_t)size * size * 4);
         glBindTexture(GL_TEXTURE_2D, tex);
-        glGetTexImage(GL_TEXTURE_2D, 0, GL_RG, GL_FLOAT, pixels.data());
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, pixels.data());
         glBindTexture(GL_TEXTURE_2D, 0);
 
         std::vector<uint8_t> rgb((size_t)size * size * 3);
         for (size_t i = 0; i < (size_t)size * size; ++i) {
-            rgb[i * 3 + 0] = static_cast<uint8_t>(std::clamp(pixels[i * 2 + 0], 0.0f, 1.0f) * 255.0f + 0.5f);
-            rgb[i * 3 + 1] = static_cast<uint8_t>(std::clamp(pixels[i * 2 + 1], 0.0f, 1.0f) * 255.0f + 0.5f);
-            rgb[i * 3 + 2] = 0;
+            rgb[i * 3 + 0] = static_cast<uint8_t>(std::clamp(pixels[i * 4 + 0], 0.0f, 1.0f) * 255.0f + 0.5f);
+            rgb[i * 3 + 1] = static_cast<uint8_t>(std::clamp(pixels[i * 4 + 1], 0.0f, 1.0f) * 255.0f + 0.5f);
+            rgb[i * 3 + 2] = static_cast<uint8_t>(std::clamp(pixels[i * 4 + 2] * 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f);
         }
         WritePNG(path, size, size, rgb);
     }

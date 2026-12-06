@@ -193,6 +193,7 @@ private:
     GLuint m_dirShadowFBO = 0;
     GLuint m_dirShadowShader = 0;
     GLuint m_dirShadowShaderInstanced = 0;   // same, model per instance (InstancedVariant.hpp)
+    GLuint m_dirShadowShaderMasked = 0;      // casters with a glTF MASK submesh: discard by the albedo's alpha
     int    m_dirShadowRes = 0;          // as allocated (InitDirShadowMap may lower the setting to fit the memory cap)
     int    m_dirCascadeCount = 0;       // array layers allocated
     bool   m_dirLightCastsShadows = false;
@@ -328,7 +329,7 @@ private:
     // Prefiltered radiance: RGBA16F cube map array, layer 0 = the sky, layer i = probe i; mip m = GGX roughness
     // m / (mips - 1), down to 8x8 faces. Captures render into m_envCaptureCube (full mip chain, read by the prefilter
     // with filtered importance sampling and by the CPU SH projection) through m_envFBO.
-    GLuint m_envBrdfLUT = 0;           // RG16F split-sum LUT, built once in Init
+    GLuint m_envBrdfLUT = 0;           // RGBA16F DFG LUT (split-sum RG + Burley diffuse B), built once in Init
     GLuint m_envPrefiltered = 0;
     int    m_envRes = 0;               // face size of the array and of the capture cube, as allocated
     int    m_envMips = 0;
@@ -371,6 +372,7 @@ private:
     // Shader programs
     GLuint m_gbufferShader = 0;
     GLuint m_gbufferShaderInstanced = 0;     // same, model per instance, for meshes that did not move this frame
+    GLuint m_gbufferShaderMasked = 0;        // same with the alpha test, for meshes with a glTF MASK submesh
     GLuint m_tonemapShader = 0;
     GLuint m_bloomThreshShader = 0;
     GLuint m_bloomKawaseShader = 0;
@@ -532,6 +534,10 @@ private:
         const glm::mat4& view, const glm::mat4& projection,
         const glm::vec3& cameraPos);
     void AdditivePass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
+        const glm::mat4& view, const glm::mat4& projection,
+        const glm::vec3& cameraPos);
+    // Alpha-blended (glTF BLEND) submeshes over the shaded scene, farthest mesh first, lit like the opaque ones.
+    void TransparentPass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
         const glm::mat4& view, const glm::mat4& projection,
         const glm::vec3& cameraPos);
     void BloomPass();

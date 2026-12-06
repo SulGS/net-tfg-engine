@@ -106,9 +106,27 @@ vec3 F_Schlick(float VdotH, vec3 F0)
     return F0 + (1.0 - F0) * pow(clamp(1.0 - VdotH, 0.0, 1.0), 5.0);
 }
 
+float F_Schlick90(float u, float f90)
+{
+    float m = clamp(1.0 - u, 0.0, 1.0);
+    float m2 = m * m;
+    return 1.0 + (f90 - 1.0) * (m2 * m2 * m);
+}
+
+// Burley / Disney diffuse (Burley 2012), Filament's form; same as DefaultShader.hpp. Its Schlick terms replace the
+// (1 - F) weighting. perceptualRoughness = sqrt(alpha).
+float Fd_Burley(float NdotV, float NdotL, float LdotH, float perceptualRoughness)
+{
+    float f90   = 0.5 + 2.0 * perceptualRoughness * LdotH * LdotH;
+    float light = F_Schlick90(NdotL, f90);
+    float view  = F_Schlick90(NdotV, f90);
+    return light * view * (1.0 / PI);
+}
+
+// energyComp: multiple-scattering compensation of the specular, as in DefaultShader.hpp.
 vec3 CookTorranceBRDF(vec3 N, vec3 V, vec3 L,
                       vec3 albedo, vec3 F0,
-                      float alpha, float metallic)
+                      float alpha, float metallic, vec3 energyComp)
 {
     vec3  H     = normalize(V + L);
     float NdotV = max(abs(dot(N, V)), 1e-5);
@@ -119,10 +137,10 @@ vec3 CookTorranceBRDF(vec3 N, vec3 V, vec3 L,
     float D   = D_GGX(NdotH, alpha);
     float Vis = V_SmithGGXCorrelated(NdotV, NdotL, alpha);
     vec3  F   = F_Schlick(VdotH, F0);
-    vec3  spec = D * Vis * F;
+    vec3  spec = D * Vis * F * energyComp;
 
-    vec3 kD   = (vec3(1.0) - F) * (1.0 - metallic);
-    vec3 diff = kD * albedo / PI;
+    float LdotH = VdotH; // H bisects V and L
+    vec3 diff = albedo * (1.0 - metallic) * Fd_Burley(NdotV, NdotL, LdotH, sqrt(alpha));
 
     return (diff + spec) * NdotL;
 }
@@ -352,9 +370,10 @@ float DirShadow()
     return 1.0;
 }
 
+// No AO on direct light (DefaultShader.hpp): ambient occlusion only dims the ambient term.
 vec3 CalcPointLights(vec3 N, vec3 V,
                      vec3 albedo, vec3 F0,
-                     float alpha, float metallic, float ao)
+                     float alpha, float metallic, vec3 energyComp)
 {
     vec3 result = vec3(0.0);
 
@@ -374,8 +393,10 @@ vec3 CalcPointLights(vec3 N, vec3 V,
         vec3  L     = lVec / dist;
         float NdotL = clamp(dot(N, L), 0.0, 1.0);
 
+        // Inverse square windowed by (1 - (d/r)^4)^2, as in DefaultShader.hpp.
         float atten = l.colorIntensity.a / max(dist * dist, 0.0001);
-        float w     = max(0.0, 1.0 - (dist / rad) * (dist / rad));
+        float d2    = (dist / rad) * (dist / rad);
+        float w     = max(0.0, 1.0 - d2 * d2);
         atten *= w * w;
 
         // Adds nothing (facing away, or no light reaching): skip the shadow lookup, which for a PCSS light is up
@@ -385,8 +406,8 @@ vec3 CalcPointLights(vec3 N, vec3 V,
         vec3  Li     = l.colorIntensity.rgb * atten;
         float shadow = GetShadowFactor(i, l.posRadius.xyz);
 
-        vec3 brdf = CookTorranceBRDF(N, V, L, albedo, F0, alpha, metallic);
-        result += brdf * Li * shadow * ao;
+        vec3 brdf = CookTorranceBRDF(N, V, L, albedo, F0, alpha, metallic, energyComp);
+        result += brdf * Li * shadow;
     }
 
     return result;
@@ -394,7 +415,7 @@ vec3 CalcPointLights(vec3 N, vec3 V,
 
 vec3 CalcDirLight(vec3 N, vec3 V,
                   vec3 albedo, vec3 F0,
-                  float alpha, float metallic, float ao)
+                  float alpha, float metallic, vec3 energyComp)
 {
     if (uDirLightColorEnabled.a < 0.5)
         return vec3(0.0);
@@ -402,12 +423,16 @@ vec3 CalcDirLight(vec3 N, vec3 V,
     vec3  L     = normalize(-uDirLightDirIntensity.xyz);
     float NdotL = clamp(dot(N, L), 0.0, 1.0);
 
+    // Facing away: adds nothing (the BRDF is scaled by NdotL). Skips the cascade PCSS.
+    if (NdotL <= 0.0)
+        return vec3(0.0);
+
     vec3 Li = uDirLightColorEnabled.rgb * uDirLightDirIntensity.w;
 
     float shadow = DirShadow();
 
-    vec3 brdf = CookTorranceBRDF(N, V, L, albedo, F0, alpha, metallic);
-    return brdf * Li * shadow * ao;
+    vec3 brdf = CookTorranceBRDF(N, V, L, albedo, F0, alpha, metallic, energyComp);
+    return brdf * Li * shadow;
 }
 
 // -------------------------------------------------------
@@ -482,8 +507,13 @@ void main()
     float ao = texture(uSSAOTex, ((gl_FragCoord.xy - 0.5) / float(max(uSSAOScale, 1)) + 0.5)
                                  / vec2(textureSize(uSSAOTex, 0))).r;
 
-    vec3 lit = CalcPointLights(N, V, albedo, F0, alpha, 0.0, ao)
-             + CalcDirLight   (N, V, albedo, F0, alpha, 0.0, ao);
+    // Multiple-scattering compensation of the direct specular (DefaultShader.hpp): Ess = A + B of the split-sum LUT.
+    vec2  dfg = texture(uEnvBrdfLUT, vec2(max(abs(dot(N, V)), 1e-4), sqrt(alpha))).rg;
+    float Ess = dfg.x + dfg.y;
+    vec3  energyComp = (Ess > 1e-3) ? 1.0 + F0 * (1.0 / Ess - 1.0) : vec3(1.0);
+
+    vec3 lit = CalcPointLights(N, V, albedo, F0, alpha, 0.0, energyComp)
+             + CalcDirLight   (N, V, albedo, F0, alpha, 0.0, energyComp);
 
     // Environment reflection, blended in harder at grazing angles the way real Fresnel behaves: the engine's sky /
     // reflection probe maps when environment lighting is on (EnvLighting.hpp, already Fresnel-weighted), the flat

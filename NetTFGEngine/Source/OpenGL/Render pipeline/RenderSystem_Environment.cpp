@@ -254,9 +254,13 @@ void RenderSystem::CompileEnvironmentShaders()
 
     // Split-sum BRDF LUT: x = NdotV, y = perceptual roughness (texel centres), RG = scale and bias of F0. Same height-
     // correlated Smith visibility as the direct lighting (DefaultShader.hpp), so both terms agree.
+    // B = the Burley diffuse integrated over the hemisphere (Frostbite, Lagarde & de Rousiers 2014, "DFG" LUT): the
+    // factor that turns the Lambert irradiance (SH) into Burley's. 1 would be plain Lambert. Same Fd_Burley as the
+    // direct lighting; with cosine-weighted samples (pdf = NdotL / pi) the estimator f * NdotL / pdf is just the
+    // product of the two Schlick terms.
     const std::string brdfFrag = std::string(R"GLSL(
         #version 430 core
-        out vec2 FragColor;
+        out vec4 FragColor;
 
         uniform int uSize;
         uniform int uSampleCount;
@@ -267,6 +271,13 @@ void RenderSystem::CompileEnvironmentShaders()
             float GGXV = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
             float GGXL = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
             return 0.5 / max(GGXV + GGXL, 1e-5);
+        }
+
+        float F_Schlick90(float u, float f90)
+        {
+            float m  = clamp(1.0 - u, 0.0, 1.0);
+            float m2 = m * m;
+            return 1.0 + (f90 - 1.0) * (m2 * m2 * m);
         }
 
         void main()
@@ -295,7 +306,23 @@ void RenderSystem::CompileEnvironmentShaders()
                 A += (1.0 - Fc) * Gv;
                 B += Fc * Gv;
             }
-            FragColor = vec2(A, B) / float(n);
+
+            // Burley diffuse, cosine-weighted hemisphere samples around N = +Z.
+            float Dd = 0.0;
+            for (uint i = 0u; i < n; ++i)
+            {
+                vec2  xi    = Hammersley(i, n);
+                float phi   = 2.0 * PI * xi.x;
+                float cosT  = sqrt(1.0 - xi.y);
+                float sinT  = sqrt(xi.y);
+                vec3  L     = vec3(cos(phi) * sinT, sin(phi) * sinT, cosT);
+                float NdotL = L.z;
+                if (NdotL <= 0.0) continue;
+                float LdotH = clamp(dot(L, normalize(V + L)), 0.0, 1.0);
+                float f90   = 0.5 + 2.0 * rough * LdotH * LdotH;
+                Dd += F_Schlick90(NdotL, f90) * F_Schlick90(NdotV, f90);
+            }
+            FragColor = vec4(A / float(n), B / float(n), Dd / float(n), 1.0);
         }
     )GLSL";
 
@@ -384,7 +411,8 @@ void RenderSystem::InitEnvironment()
     // BRDF LUT: depends on nothing but the BRDF, rendered once.
     glGenTextures(1, &m_envBrdfLUT);
     glBindTexture(GL_TEXTURE_2D, m_envBrdfLUT);
-    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RG16F, kBrdfLutSize, kBrdfLutSize);
+    // RGBA, not RGB: RGB16F isn't a required color-renderable format in GL 4.3. A spare channel.
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16F, kBrdfLutSize, kBrdfLutSize);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -400,7 +428,7 @@ void RenderSystem::InitEnvironment()
     const GLenum lutStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (lutStatus != GL_FRAMEBUFFER_COMPLETE)
         Debug::Error("RenderSystem") << "BRDF LUT FBO incomplete (status 0x" << std::hex << lutStatus << std::dec
-            << ", RG16F " << kBrdfLutSize << "x" << kBrdfLutSize << ")\n";
+            << ", RGBA16F " << kBrdfLutSize << "x" << kBrdfLutSize << ")\n";
     if (!m_envBrdfShader)
         Debug::Error("RenderSystem") << "BRDF LUT not rendered: no BRDF shader\n";
     glViewport(0, 0, kBrdfLutSize, kBrdfLutSize);

@@ -261,6 +261,10 @@ void RenderSystem::Update(EntityManager& entityManager,
         DumpStage("ssr", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
     }
 
+    // Alpha-blended surfaces: not in the GBuffer either, so after SSR for the same reason as the particles.
+    m_gpuTimer.Mark("Transparent");
+    TransparentPass(meshQuery, view, projection, cameraPos);
+
     m_gpuTimer.Mark("Particles");
     if (m_particleSystem) {
         m_particleSystem->Draw(view, projection);
@@ -364,6 +368,7 @@ void RenderSystem::ReleaseGPUResources()
     smp(m_dirShadowCmpSampler);
     prog(m_dirShadowShader);
     prog(m_dirShadowShaderInstanced);
+    prog(m_dirShadowShaderMasked);
     // GBuffer
     fbo(m_gbufferFBO);
     tex(m_gbufferNormalTex);
@@ -373,6 +378,7 @@ void RenderSystem::ReleaseGPUResources()
     tex(m_gbufferDepthTex);
     prog(m_gbufferShader);
     prog(m_gbufferShaderInstanced);
+    prog(m_gbufferShaderMasked);
     buf(m_instanceVBO);
     m_instanceCapacity = 0;
     m_instanceOffset = 0;

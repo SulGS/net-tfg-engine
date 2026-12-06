@@ -27,20 +27,30 @@ public:
         const glm::mat4& view,
         const glm::mat4& projection) const;
 
-    void draw() const;
-    void drawGeometryOnly() const;
+    // Which submeshes a draw covers, by their glTF alpha mode (SubMeshRange::alphaMode): the opaque passes (shading,
+    // GBuffer, shadows) take OPAQUE and MASK, RenderSystem::TransparentPass takes BLEND.
+    enum class SubMeshFilter { All, Opaque, Blend };
+
+    // Every draw binds each submesh's material factors UBO (MaterialFactors.hpp) before drawing it.
+    void draw(SubMeshFilter filter = SubMeshFilter::Opaque) const;
+    // alphaTest: also binds each MASK submesh's albedo map to unit 0, for a depth-only shader that discards by its alpha.
+    void drawGeometryOnly(SubMeshFilter filter = SubMeshFilter::All, bool alphaTest = false) const;
 
     // Instanced versions (InstancedVariant.hpp): `count` instances whose data starts at `offset` in `instanceVBO`.
     // The caller has bound the instanced program. Only when canDrawInstanced().
     bool canDrawInstanced() const { return buffer && buffer->instanceAttribs; }
     void drawInstanced(GLuint instanceVBO, GLintptr offset, GLsizei count) const;
-    void drawGeometryInstanced(GLuint instanceVBO, GLintptr offset, GLsizei count) const;
+    void drawGeometryInstanced(GLuint instanceVBO, GLintptr offset, GLsizei count,
+        SubMeshFilter filter = SubMeshFilter::All, bool alphaTest = false) const;
+
+    bool hasMaskedSubMesh() const { return buffer && buffer->hasMaskedSubMesh; }
+    bool hasBlendSubMesh() const { return buffer && buffer->hasBlendSubMesh; }
 
     // The shared MeshBuffer's VAO (0 without one): meshes with the same one can be batched together.
     GLuint bufferVAO() const { return buffer ? buffer->VAO : 0; }
 
-    // GBuffer pre-pass — binds only albedo (unit 0), normal map (unit 1) and MR map (unit 2),
-    // then draws geometry. The caller must have already set its matrices on the gbuffer shader; its sampler units are
+    // GBuffer pre-pass — binds only albedo (unit 0), normal map (unit 1) and MR map (unit 2) and the factors UBO,
+    // then draws the opaque (OPAQUE + MASK) submeshes. The caller must have already set its matrices on the gbuffer shader; its sampler units are
     // fixed at link time (Material::ApplyEngineSamplerUnits).
     void drawGBuffer(GLuint gbufferShader) const;
     // Same with `count` instances from instanceVBO (the caller bound an instanced GBuffer program).

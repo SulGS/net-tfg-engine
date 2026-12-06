@@ -231,8 +231,30 @@ void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& m
             continue;
         }
 
-        if (prevModel == model && m_gbufferShaderInstanced && meshC->mesh->canDrawInstanced()) {
+        // An alpha-tested (MASK) submesh needs the discard, which only m_gbufferShaderMasked has (see the shader):
+        // such meshes go one by one, never into the instanced batch.
+        const bool masked = meshC->mesh->hasMaskedSubMesh() && m_gbufferShaderMasked;
+
+        if (!masked && prevModel == model && m_gbufferShaderInstanced && meshC->mesh->canDrawInstanced()) {
             still.push_back({ meshC, model });
+            continue;
+        }
+
+        // Per mesh on the CPU instead of an inverse() per vertex in the shader.
+        const glm::mat4 modelView = view * model;
+        const glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(modelView)));
+
+        if (masked) {
+            glUseProgram(m_gbufferShaderMasked);
+            glUniform1f(CachedUniformLocation(m_gbufferShaderMasked, "uHasEnvReflection"), hasEnv);
+            glUniformMatrix4fv(CachedUniformLocation(m_gbufferShaderMasked, "uModelViewProjection"), 1, GL_FALSE,
+                glm::value_ptr(viewProjection * model));
+            glUniformMatrix4fv(CachedUniformLocation(m_gbufferShaderMasked, "uPrevModelViewProjection"), 1, GL_FALSE,
+                glm::value_ptr(viewProjection * prevModel));
+            glUniformMatrix3fv(CachedUniformLocation(m_gbufferShaderMasked, "uViewNormalMatrix"), 1, GL_FALSE,
+                glm::value_ptr(normalMatrix));
+            meshC->mesh->drawGBuffer(m_gbufferShaderMasked);
+            engineShaderBound = false;
             continue;
         }
 
@@ -242,9 +264,6 @@ void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& m
             engineShaderBound = true;
         }
 
-        // Per mesh on the CPU instead of an inverse() per vertex in the shader.
-        const glm::mat4 modelView = view * model;
-        const glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(modelView)));
         glUniformMatrix4fv(mvpLoc, 1, GL_FALSE, glm::value_ptr(viewProjection * model));
         glUniformMatrix4fv(prevMvpLoc, 1, GL_FALSE, glm::value_ptr(viewProjection * prevModel));
         glUniformMatrix3fv(normalMatLoc, 1, GL_FALSE, glm::value_ptr(normalMatrix));
@@ -584,8 +603,10 @@ void RenderSystem::ShadowPass(EntityManager& em, EntityManager::Query<MeshCompon
             size_t j = i + 1;
             const GLuint vao = runMesh[i]->bufferVAO();
             while (j < instances.size() && runMesh[j]->bufferVAO() == vao) ++j;
+            // BLEND submeshes cast no shadow; MASK ones get their albedo bound for the shader's alpha test.
             runMesh[i]->drawGeometryInstanced(m_instanceVBO,
-                base + static_cast<GLintptr>(i * sizeof(InstancedVariant::Instance)), static_cast<GLsizei>(j - i));
+                base + static_cast<GLintptr>(i * sizeof(InstancedVariant::Instance)), static_cast<GLsizei>(j - i),
+                Mesh::SubMeshFilter::Opaque, runMesh[i]->hasMaskedSubMesh());
             i = j;
         }
         m_shadowCasterDraws += static_cast<int>(instances.size());
@@ -790,7 +811,9 @@ void RenderSystem::DirShadowPass(EntityManager::Query<MeshComponent, Transform>&
         glUniformMatrix4fv(locLightSpace, 1, GL_FALSE, glm::value_ptr(lightSpace));
 
         static std::vector<const DirCaster*> batched;   // render thread only; capacity reused
+        static std::vector<const DirCaster*> masked;    // casters with a MASK submesh: alpha-tested shader
         batched.clear();
+        masked.clear();
         for (const DirCaster& c : casters) {
             // Outside the cascade's ortho box: beside it (x/y) or beyond its far side. Not on the near side: depth
             // clamp keeps casters between the light and the near plane, and those still shadow the slice.
@@ -799,9 +822,22 @@ void RenderSystem::DirShadowPass(EntityManager::Query<MeshComponent, Transform>&
                 const float reach = radius + c.radius;
                 if (std::abs(v.x) > reach || std::abs(v.y) > reach || -v.z - c.radius > depthRange) continue;
             }
+            if (c.mesh->hasMaskedSubMesh() && m_dirShadowShaderMasked) { masked.push_back(&c); continue; }
             if (m_dirShadowShaderInstanced && c.mesh->canDrawInstanced()) { batched.push_back(&c); continue; }
             glUniformMatrix4fv(locModel, 1, GL_FALSE, glm::value_ptr(c.model));
-            c.mesh->drawGeometryOnly();
+            c.mesh->drawGeometryOnly(Mesh::SubMeshFilter::Opaque);   // BLEND submeshes cast no shadow
+        }
+
+        if (!masked.empty()) {
+            glUseProgram(m_dirShadowShaderMasked);
+            glUniformMatrix4fv(CachedUniformLocation(m_dirShadowShaderMasked, "uLightSpaceMatrix"), 1, GL_FALSE,
+                glm::value_ptr(lightSpace));
+            const GLint locModelMasked = CachedUniformLocation(m_dirShadowShaderMasked, "uModel");
+            for (const DirCaster* c : masked) {
+                glUniformMatrix4fv(locModelMasked, 1, GL_FALSE, glm::value_ptr(c->model));
+                c->mesh->drawGeometryOnly(Mesh::SubMeshFilter::Opaque, true);
+            }
+            glUseProgram(m_dirShadowShader);
         }
 
         // Casters sharing a MeshBuffer (the pillars, the tiles): one instanced draw per buffer.
@@ -823,7 +859,8 @@ void RenderSystem::DirShadowPass(EntityManager::Query<MeshComponent, Transform>&
                 const GLuint vao = batched[i]->mesh->bufferVAO();
                 while (j < batched.size() && batched[j]->mesh->bufferVAO() == vao) ++j;
                 batched[i]->mesh->drawGeometryInstanced(m_instanceVBO,
-                    base + static_cast<GLintptr>(i * sizeof(InstancedVariant::Instance)), static_cast<GLsizei>(j - i));
+                    base + static_cast<GLintptr>(i * sizeof(InstancedVariant::Instance)), static_cast<GLsizei>(j - i),
+                    Mesh::SubMeshFilter::Opaque);
                 i = j;
             }
             glUseProgram(m_dirShadowShader);
@@ -1086,6 +1123,66 @@ void RenderSystem::AdditivePass(EntityManager::Query<MeshComponent, Transform>& 
 
     // The laser beams share one Material (their state is in MeshComponent::instanceParams): one instanced draw.
     DrawItemsBatched(visible, view, projection, cameraPos, true);
+
+    glDepthMask(GL_TRUE);
+    glBlendFuncSeparate(srcRGB, dstRGB, srcA, dstA);
+    if (!blendWasOn) glDisable(GL_BLEND);
+}
+
+// glTF BLEND submeshes: not in the GBuffer, the shadow maps or ShadingPass. Drawn here over the finished opaque scene
+// (resolved depth), farthest mesh first so they composite in order, depth-tested without writing depth, with the
+// default lighting: the shader skips the SSAO and the Forward+ tile lists for them (both describe the opaque surface
+// behind) and outputs the base colour's alpha. Sorting is per mesh, not per triangle: interpenetrating transparent
+// meshes, or one mesh seen through itself, can still composite out of order.
+void RenderSystem::TransparentPass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
+    const glm::mat4& view,
+    const glm::mat4& projection,
+    const glm::vec3& cameraPos)
+{
+    struct BlendDraw { MeshComponent* meshC; glm::mat4 model; float dist; };
+    static std::vector<BlendDraw> draws;   // render thread only; capacity reused
+    draws.clear();
+    const ViewFrustum frustum(projection * view);
+    for (auto [entity, meshC, transform] : meshQuery) {
+        if (!meshC->enabled || !meshC->mesh || meshC->additive || !meshC->mesh->hasBlendSubMesh()) continue;
+        const glm::mat4 model = transform->getModelMatrix();
+        if (!frustum.MeshVisible(*meshC->mesh, model)) continue;
+        glm::vec3 c;
+        float r;
+        const float dist = meshC->mesh->worldBoundingSphere(model, c, r)
+            ? glm::length(c - cameraPos) : glm::length(glm::vec3(model[3]) - cameraPos);
+        draws.push_back({ meshC, model, dist });
+    }
+    if (draws.empty()) return;
+    std::stable_sort(draws.begin(), draws.end(), [](const BlendDraw& a, const BlendDraw& b) { return a.dist > b.dist; });
+
+    const GLboolean blendWasOn = glIsEnabled(GL_BLEND);
+    GLint srcRGB, dstRGB, srcA, dstA;
+    glGetIntegerv(GL_BLEND_SRC_RGB, &srcRGB);
+    glGetIntegerv(GL_BLEND_DST_RGB, &dstRGB);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &srcA);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &dstA);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, m_hdrFBO);
+    GLenum drawBuf = GL_COLOR_ATTACHMENT0;
+    glDrawBuffers(1, &drawBuf);
+    glViewport(0, 0, m_screenW, m_screenH);
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    // Colour: over. Alpha: the target's kept as it is.
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+
+    BindLightingInputs(false, cameraPos);
+    for (const BlendDraw& d : draws) {
+        Material* mat = d.meshC->mesh->getMaterial();
+        if (!mat || !mat->getProgram()) continue;
+        mat->bind(d.model, view, projection, d.meshC->instanceParams);
+        d.meshC->mesh->draw(Mesh::SubMeshFilter::Blend);
+    }
+    UnbindLightingInputs();
 
     glDepthMask(GL_TRUE);
     glBlendFuncSeparate(srcRGB, dstRGB, srcA, dstA);

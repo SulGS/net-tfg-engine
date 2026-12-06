@@ -18,6 +18,7 @@
 #include "Utils/Debug/Debug.hpp"
 #include "OpenGL/Render pipeline/RenderSettings.hpp"
 #include "OpenGL/Render pipeline/InstancedVariant.hpp"
+#include "OpenGL/Render pipeline/MaterialFactors.hpp"
 
 struct PreparedTexture {
     int width = 0;
@@ -38,6 +39,7 @@ struct PreparedSubMesh {
     int mrTex = -1;
     int occlusionTex = -1;
     int emissiveTex = -1;
+    MaterialFactors::Block factors;   // engine default (no material) unless the primitive has one, see PrepareMeshBuffer
 };
 
 struct PreparedMesh {
@@ -396,49 +398,71 @@ namespace MeshBufferLoader
                     }
                 }
 
-                // Generate tangents if the mesh didn't provide them
+                // The primitive's triangle list: its index accessor, or 0..count-1 when it has none (glTF allows
+                // non-indexed primitives; they used to get no indices and so were never drawn).
+                std::vector<uint32_t> primIndices;
+                if (prim.indices >= 0) {
+                    const auto& idxAcc = model.accessors[prim.indices];
+                    const auto& idxView = model.bufferViews[idxAcc.bufferView];
+                    const auto& idxBuf = model.buffers[idxView.buffer];
+                    const uint8_t* idxBase = idxBuf.data.data() + idxView.byteOffset + idxAcc.byteOffset;
+                    primIndices.resize(idxAcc.count);
+                    for (size_t i = 0; i < idxAcc.count; ++i) {
+                        if (idxAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE)
+                            primIndices[i] = idxBase[i];
+                        else if (idxAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT)
+                            primIndices[i] = reinterpret_cast<const uint16_t*>(idxBase)[i];
+                        else
+                            primIndices[i] = reinterpret_cast<const uint32_t*>(idxBase)[i];
+                    }
+                }
+                else {
+                    primIndices.resize(posAcc.count);
+                    for (size_t i = 0; i < posAcc.count; ++i) primIndices[i] = static_cast<uint32_t>(i);
+                }
+
+                // Generate tangents if the mesh didn't provide them: per-triangle dP/du and dP/dv accumulated per
+                // vertex. w is the handedness glTF expects (bitangent = cross(N, T) * w): -1 where the UVs are mirrored,
+                // which a fixed +1 got wrong (the normal map's relief came out inverted on one half of a symmetric
+                // model). glTF's v runs down the image while the normal map's +Y is up, so the bitangent the map wants is
+                // -dP/dv.
                 if (!getTan) {
                     std::vector<glm::vec3> tangentAccum(posAcc.count, glm::vec3(0.0f));
+                    std::vector<glm::vec3> bitangentAccum(posAcc.count, glm::vec3(0.0f));
 
-                    if (prim.indices >= 0) {
-                        const auto& idxAcc = model.accessors[prim.indices];
-                        const auto& idxView = model.bufferViews[idxAcc.bufferView];
-                        const auto& idxBuf = model.buffers[idxView.buffer];
+                    for (size_t i = 0; i + 2 < primIndices.size(); i += 3) {
+                        const uint32_t i0 = primIndices[i], i1 = primIndices[i + 1], i2 = primIndices[i + 2];
+                        if (i0 >= posAcc.count || i1 >= posAcc.count || i2 >= posAcc.count) continue;
 
-                        auto getIdx = [&](size_t i) -> uint32_t {
-                            if (idxAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT)
-                                return reinterpret_cast<const uint16_t*>(idxBuf.data.data() + idxView.byteOffset + idxAcc.byteOffset)[i];
-                            return reinterpret_cast<const uint32_t*>(idxBuf.data.data() + idxView.byteOffset + idxAcc.byteOffset)[i];
-                        };
+                        const Vertex& v0 = vertices[vertOffset + i0];
+                        const Vertex& v1 = vertices[vertOffset + i1];
+                        const Vertex& v2 = vertices[vertOffset + i2];
 
-                        for (size_t i = 0; i + 2 < idxAcc.count; i += 3) {
-                            const uint32_t i0 = getIdx(i), i1 = getIdx(i + 1), i2 = getIdx(i + 2);
+                        const glm::vec3 edge1 = v1.position - v0.position;
+                        const glm::vec3 edge2 = v2.position - v0.position;
+                        const glm::vec2 dUV1 = v1.uv - v0.uv;
+                        const glm::vec2 dUV2 = v2.uv - v0.uv;
 
-                            Vertex& v0 = vertices[vertOffset + i0];
-                            Vertex& v1 = vertices[vertOffset + i1];
-                            Vertex& v2 = vertices[vertOffset + i2];
+                        const float det = dUV1.x * dUV2.y - dUV2.x * dUV1.y;
+                        if (glm::abs(det) < 1e-6f) continue;
 
-                            const glm::vec3 edge1 = v1.position - v0.position;
-                            const glm::vec3 edge2 = v2.position - v0.position;
-                            const glm::vec2 dUV1 = v1.uv - v0.uv;
-                            const glm::vec2 dUV2 = v2.uv - v0.uv;
+                        const float f = 1.0f / det;
+                        const glm::vec3 T = f * (dUV2.y * edge1 - dUV1.y * edge2);    // dP/du
+                        const glm::vec3 B = f * (dUV1.x * edge2 - dUV2.x * edge1);    // dP/dv
 
-                            const float det = dUV1.x * dUV2.y - dUV2.x * dUV1.y;
-                            if (glm::abs(det) < 1e-6f) continue;
-
-                            const float f = 1.0f / det;
-                            const glm::vec3 T = f * (dUV2.y * edge1 - dUV1.y * edge2);
-
-                            tangentAccum[i0] += T;
-                            tangentAccum[i1] += T;
-                            tangentAccum[i2] += T;
-                        }
+                        tangentAccum[i0] += T;
+                        tangentAccum[i1] += T;
+                        tangentAccum[i2] += T;
+                        bitangentAccum[i0] += B;
+                        bitangentAccum[i1] += B;
+                        bitangentAccum[i2] += B;
                     }
 
                     for (size_t i = 0; i < posAcc.count; ++i) {
                         Vertex& v = vertices[vertOffset + i];
                         const glm::vec3 N = v.normal;
                         glm::vec3 T = tangentAccum[i];
+                        float w = 1.0f;
 
                         if (glm::length(T) < 1e-6f) {
                             if (glm::abs(N.x) > 0.9f)
@@ -448,28 +472,17 @@ namespace MeshBufferLoader
                         }
                         else {
                             T = glm::normalize(T - glm::dot(T, N) * N);
+                            if (glm::dot(glm::cross(N, T), -bitangentAccum[i]) < 0.0f) w = -1.0f;
                         }
 
-                        v.tangent = glm::vec4(T, 1.0f);
+                        v.tangent = glm::vec4(T, w);
                     }
                 }
 
-                size_t primIndexCount = 0;
-                if (prim.indices >= 0) {
-                    const auto& idxAcc = model.accessors[prim.indices];
-                    const auto& idxView = model.bufferViews[idxAcc.bufferView];
-                    const auto& idxBuf = model.buffers[idxView.buffer];
-                    const uint8_t* idxBase = idxBuf.data.data() + idxView.byteOffset + idxAcc.byteOffset;
-
-                    primIndexCount = idxAcc.count;
-                    indices.reserve(indices.size() + idxAcc.count);
-                    for (size_t i = 0; i < idxAcc.count; ++i) {
-                        uint32_t index = (idxAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT)
-                            ? static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(idxBase)[i])
-                            : reinterpret_cast<const uint32_t*>(idxBase)[i];
-                        indices.push_back(index + static_cast<uint32_t>(vertOffset));
-                    }
-                }
+                const size_t primIndexCount = primIndices.size();
+                indices.reserve(indices.size() + primIndexCount);
+                for (uint32_t index : primIndices)
+                    indices.push_back(index + static_cast<uint32_t>(vertOffset));
 
                 PreparedSubMesh smr{};
                 smr.indexOffset = static_cast<uint32_t>(indices.size() - primIndexCount);
@@ -483,7 +496,28 @@ namespace MeshBufferLoader
                     smr.normalTex = prepareTex(mat.normalTexture.index, false, true);      // linear, isNormalMap
                     smr.mrTex = prepareTex(pbr.metallicRoughnessTexture.index, false);     // linear
                     smr.occlusionTex = prepareTex(mat.occlusionTexture.index, false);      // linear
-                    smr.emissiveTex = prepareTex(mat.emissiveTexture.index, false);        // linear
+                    smr.emissiveTex = prepareTex(mat.emissiveTexture.index, true);         // sRGB (glTF 2.0, 3.9.3)
+
+                    // Constant factors, glTF defaults where the file leaves them out (tinygltf fills those in).
+                    MaterialFactors::Block& f = smr.factors;
+                    auto vec4At = [](const std::vector<double>& v, glm::vec4 def) {
+                        for (int c = 0; c < 4 && c < static_cast<int>(v.size()); ++c) def[c] = static_cast<float>(v[c]);
+                        return def;
+                    };
+                    f.baseColor = vec4At(pbr.baseColorFactor, glm::vec4(1.0f));
+                    const glm::vec4 emissive = vec4At(mat.emissiveFactor, glm::vec4(0.0f));
+                    f.emissive = glm::vec4(glm::vec3(emissive), static_cast<float>(mat.normalTexture.scale));
+                    f.metallic = static_cast<float>(pbr.metallicFactor);
+                    f.roughness = static_cast<float>(pbr.roughnessFactor);
+                    f.occlusionStrength = static_cast<float>(mat.occlusionTexture.strength);
+                    f.alphaCutoff = static_cast<float>(mat.alphaCutoff);
+                    f.alphaMode = mat.alphaMode == "MASK" ? MaterialFactors::Mask
+                                : mat.alphaMode == "BLEND" ? MaterialFactors::Blend
+                                : MaterialFactors::Opaque;
+                }
+                else {
+                    // No material: the engine's default surface, not glTF's default material (which is a full metal).
+                    smr.factors.metallic = 0.0f;
                 }
 
                 out.subMeshes.push_back(smr);
@@ -592,8 +626,15 @@ namespace MeshBufferLoader
             smr.mrTex = texId(sm.mrTex);
             smr.occlusionTex = texId(sm.occlusionTex);
             smr.emissiveTex = texId(sm.emissiveTex);
+            smr.alphaMode = sm.factors.alphaMode;
+            glGenBuffers(1, &smr.factorsUBO);
+            glBindBuffer(GL_UNIFORM_BUFFER, smr.factorsUBO);
+            glBufferData(GL_UNIFORM_BUFFER, sizeof(MaterialFactors::Block), &sm.factors, GL_STATIC_DRAW);
+            buffer.hasMaskedSubMesh |= smr.alphaMode == MaterialFactors::Mask;
+            buffer.hasBlendSubMesh |= smr.alphaMode == MaterialFactors::Blend;
             buffer.subMeshes.push_back(smr);
         }
+        glBindBuffer(GL_UNIFORM_BUFFER, 0);
         buffer.boundsCenter = prepared.boundsCenter;
         buffer.boundsRadius = prepared.boundsRadius;
 

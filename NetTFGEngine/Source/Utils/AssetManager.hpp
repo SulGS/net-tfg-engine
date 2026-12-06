@@ -71,7 +71,9 @@ struct SubMeshRange {
     GLuint   normalTex = 0;  // tangent-space     (RGB)
     GLuint   mrTex = 0;  // G=roughness B=metallic
     GLuint   occlusionTex = 0;  // R=AO
-    GLuint   emissiveTex = 0;  // RGB HDR emissive
+    GLuint   emissiveTex = 0;  // RGB emissive (sRGB)
+    GLuint   factorsUBO = 0;   // glTF material factors + alpha mode (Render pipeline/MaterialFactors.hpp)
+    int      alphaMode = 0;    // MaterialFactors::AlphaMode, also in the UBO: which passes draw this submesh
 };
 
 struct MeshBuffer {
@@ -85,6 +87,10 @@ struct MeshBuffer {
     float     boundsRadius = -1.0f;
     // The VAO has the per-instance attributes (InstancedVariant.hpp), so instanced draws can use it.
     bool      instanceAttribs = false;
+    // Some submesh is alpha-tested (MASK: the shadow passes then need its albedo) / alpha-blended (BLEND: drawn in
+    // RenderSystem::TransparentPass, not in the opaque passes).
+    bool      hasMaskedSubMesh = false;
+    bool      hasBlendSubMesh = false;
 };
 
 

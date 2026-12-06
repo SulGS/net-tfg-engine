@@ -327,6 +327,7 @@ private:
                     if (sm.mrTex)        glDeleteTextures(1, &sm.mrTex);
                     if (sm.occlusionTex) glDeleteTextures(1, &sm.occlusionTex);
                     if (sm.emissiveTex)  glDeleteTextures(1, &sm.emissiveTex);
+                    if (sm.factorsUBO)   glDeleteBuffers(1, &sm.factorsUBO);
                 }
                 if (buffer.EBO) glDeleteBuffers(1, &buffer.EBO);
                 if (buffer.VBO) glDeleteBuffers(1, &buffer.VBO);
