@@ -1,15 +1,17 @@
-﻿#ifndef NETCODE_CLIENT_WINDOW_H
+#ifndef NETCODE_CLIENT_WINDOW_H
 #define NETCODE_CLIENT_WINDOW_H
 #include "netcode_common.hpp"
-#include "OpenGL/OpenGLWindow.hpp"
-#include "OpenGL/Mesh.hpp"
-#include "OpenGL/Render pipeline/RenderSettings.hpp"
-#include "OpenGL/GPUInfo.hpp"
-#include "OpenGL/LoadingScreen.hpp"
+#include "Platform/AppWindow.hpp"
+#include "Render/Mesh.hpp"
+#include "Render/Render pipeline/RenderSettings.hpp"
+#include "Render/GPUInfo.hpp"
+#include "Render/LoadingScreen.hpp"
 #include "Utils/LoadPlan.hpp"
 #include "Utils/Input.hpp"
 #include "Utils/InputMap.hpp"
 #include "Utils/Debug/Debug.hpp"
+#include "stb_image_write.h"
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <algorithm>
@@ -66,20 +68,20 @@ class ClientWindow {
     int tickCount = 0;
 
     // Singleton window instance (shared across all ClientWindow instances)
-    static OpenGLWindow* window;
+    static AppWindow* window;
     static std::mutex windowMutex;
     static std::thread renderThread;
     static std::vector<ClientWindow*> activeInstances;
     static bool threadRunning;
 
-    // Tasks queued from other threads to run on the render thread, where the
-    // GL context is current. Drained once per renderLoop iteration.
+    // Tasks queued from other threads to run on the render thread, which owns
+    // the RHI device. Drained once per renderLoop iteration.
     static std::vector<std::function<void()>> pendingTasks;
 
     // Set at thread start; lets RunOnRenderThread detect reentrant calls from the render thread itself and run inline instead of deadlocking on its own queue.
     static std::thread::id renderThreadId;
 
-    // Set by renderLoop() when the OS window is asked to close, without touching threadRunning/the GL context, so shutdown can release ECS GL resources before the context is destroyed.
+    // Set by renderLoop() when the OS window is asked to close, without touching threadRunning/the RHI device, so shutdown can release ECS GPU resources before the device is destroyed.
     static std::atomic<bool> closeRequested;
 
     // Smoothed real (measured) frame rate of the render loop, refreshed every
@@ -87,8 +89,9 @@ class ClientWindow {
     // which is the configured cap, not what's actually being achieved.
     static std::atomic<float> currentFps;
 
-    // Drawn over the scenes while one loads (render thread only; created on first use, released before the context).
+    // Drawn over the scenes while one loads (render thread only; created on first use, released before the device).
     static std::unique_ptr<LoadingScreen> loadingScreen;
+    static inline std::chrono::high_resolution_clock::time_point statsHistoryStart{};
 
     // Load plan steps run each frame until this much time is spent (a single step can't be cut, so it may overrun).
     static constexpr std::chrono::microseconds kLoadSliceBudget{ 12000 };
@@ -109,7 +112,7 @@ class ClientWindow {
     std::chrono::steady_clock::time_point loadStart;
     std::chrono::steady_clock::time_point loadEnd;
 
-    void BeginLoad(OpenGLWindow* win) {
+    void BeginLoad(AppWindow* win) {
         needsInit = false;
         loadPlan = LoadPlan{};
         if (buildLoadPlanCallback) buildLoadPlanCallback(loadPlan, RenderState, win);
@@ -122,7 +125,26 @@ class ClientWindow {
         smoothFramesSinceInit.store(0);
     }
 
+    // --screenshot-after=N (testing the graphics backends): N seconds after the render loop starts, the window's back
+    // buffer (scene and UI, what is about to be presented) is saved as Render/screenshot_<api>.png and the window is
+    // asked to close. Negative = off.
+    static inline double screenshotAfterS = -1.0;
+    static void SaveBackBufferScreenshot() {
+        const int w = window->getWidth(), h = window->getHeight();
+        std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+        if (!rhi::D().ReadTexture(rhi::D().BackBuffer(), 0, 0, 0, 0, w, h, rhi::PixelFormat::RGB8, rgb.data())) return;
+        std::error_code ec;
+        std::filesystem::create_directories("Render", ec);
+        std::string api = rhi::BackendName(rhi::D().Info().backend);
+        for (char& c : api) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::string path = "Render/screenshot_" + api + ".png";
+        // Row 0 is the bottom: written from the last row up.
+        stbi_write_png(path.c_str(), w, h, 3, rgb.data() + static_cast<size_t>(w) * 3 * (h - 1), -w * 3);
+        Debug::Info("ClientWindow") << "Screenshot saved: " << path << " (" << w << "x" << h << ")\n";
+    }
+
 public:
+    static void SetScreenshotAfter(double seconds) { screenshotAfterS = seconds; }
 
     // Real, measured FPS (exponential moving average), not the configured target.
     static float GetCurrentFPS() { return currentFps.load(std::memory_order_relaxed); }
@@ -138,8 +160,8 @@ public:
     std::chrono::steady_clock::time_point lastLocalUpdate;
     std::chrono::steady_clock::time_point previousLocalUpdate;
     // Fills the plan that sets the scene up (IGameRenderer::BuildLoadPlan); renderLoop() runs it a slice per frame.
-    std::function<void(LoadPlan&, const GameStateBlob&, OpenGLWindow*)> buildLoadPlanCallback;
-    std::function<void(GameStateBlob&, OpenGLWindow*)> renderCallback;
+    std::function<void(LoadPlan&, const GameStateBlob&, AppWindow*)> buildLoadPlanCallback;
+    std::function<void(GameStateBlob&, AppWindow*)> renderCallback;
     std::function<void(const GameStateBlob&, const GameStateBlob&, const GameStateBlob&, const GameStateBlob&, GameStateBlob&, float, float)> interpolationCallback;
 
     bool needsInit;  // Track per-instance initialization
@@ -161,8 +183,8 @@ public:
     // game thread when it stamps each input (InputEntry::viewTime) for the server's lag compensation.
     int GetDisplayedServerTime() const { return displayedServerTime.load(std::memory_order_relaxed); }
 
-    ClientWindow(std::function<void(LoadPlan&, const GameStateBlob&, OpenGLWindow*)> loadPlanCb,
-        std::function<void(GameStateBlob&, OpenGLWindow*)> renderCb,
+    ClientWindow(std::function<void(LoadPlan&, const GameStateBlob&, AppWindow*)> loadPlanCb,
+        std::function<void(GameStateBlob&, AppWindow*)> renderCb,
         std::function<void(const GameStateBlob&, const GameStateBlob&, const GameStateBlob&, const GameStateBlob&, GameStateBlob&, float, float)> interpolationCb)
         : buildLoadPlanCallback(loadPlanCb), renderCallback(renderCb), interpolationCallback(interpolationCb), needsInit(true)
     {
@@ -201,11 +223,38 @@ public:
                 const int windowW = rs.getWindowWidth() > 0 ? rs.getWindowWidth() : width;
                 const int windowH = rs.getWindowHeight() > 0 ? rs.getWindowHeight() : height;
 
-                window = new OpenGLWindow(windowW, windowH, title);
+                // The graphics API: the saved one (or --renderer) first, the other one if it can't start (no Vulkan
+                // driver, a missing feature, a GL context older than 4.3). The setting isn't changed by the fallback:
+                // the next launch tries the preferred API again.
+                {
+                    const int over = AppWindow::backendOverride();
+                    const rhi::Backend preferred = over >= 0 ? static_cast<rhi::Backend>(over)
+                        : (rs.getRenderBackend() == RenderSettings::kRendererOpenGL ? rhi::Backend::OpenGL : rhi::Backend::Vulkan);
+                    const rhi::Backend other = preferred == rhi::Backend::Vulkan ? rhi::Backend::OpenGL : rhi::Backend::Vulkan;
+                    const bool debug = AppWindow::debugContextRequested();
+                    for (rhi::Backend api : { preferred, other }) {
+                        AppWindow* w = AppWindow::Create(windowW, windowH, title, api);
+                        if (w) {
+                            rhi::DeviceCreateInfo ci;
+                            ci.window = w->getWindow();
+                            ci.debug = debug;
+                            ci.vsync = rs.getVsyncEnabled();
+                            if (rhi::CreateDevice(api, ci)) { window = w; break; }
+                            delete w;
+                        }
+                        Debug::Warning("ClientWindow") << rhi::BackendName(api) << " could not be started"
+                            << (api == preferred ? ", trying " + std::string(rhi::BackendName(other)) : std::string()) << "\n";
+                    }
+                    if (!window) {
+                        Debug::Error("ClientWindow") << "No graphics API could be started (Vulkan 1.2 or OpenGL 4.3 needed)\n";
+                        closeRequested = true;
+                        return;
+                    }
+                }
                 window->setWindowedSize(windowW, windowH); // clamps to the monitor and centres
                 Input::Init(window->getWindow());
 
-                // Needs the context just created; before any scene's RenderSystem reads the settings.
+                // Needs the device just created; before any scene's RenderSystem reads the settings.
                 {
                     int fbW = 0, fbH = 0;
                     glfwGetFramebufferSize(window->getWindow(), &fbW, &fbH);
@@ -216,7 +265,7 @@ public:
                         GPUInfo::VideoMemoryBytes(), fbH);
                 }
 
-                // Engine-level GL resources that don't belong to any scene: compile the default surface shader now, with the context just created, instead of on the first mesh.
+                // Engine-level GPU resources that don't belong to any scene: compile the default surface shader now, with the device just created, instead of on the first mesh.
                 Mesh::InitDefaultMaterial();
 
                 // Apply window mode and VSync saved from a previous session.
@@ -225,10 +274,12 @@ public:
 
                 renderLoop();
 
-                // While the GL context still exists (deleting the window destroys it).
+                // While the RHI device still exists (it goes before the window it presents to).
                 if (loadingScreen) loadingScreen->Release();
                 loadingScreen.reset();
                 Mesh::ReleaseDefaultMaterial();
+                rhi::D().Finish();
+                rhi::DestroyDevice();
 
                 delete window;
                 window = nullptr;
@@ -324,7 +375,7 @@ public:
         return closeRequested.load();
     }
 
-    // Runs fn on the render thread (blocking) since the GL context is only current there; runs inline if already on it (avoids deadlocking on its own queue), and skips fn entirely if the render thread isn't running (shutdown, no safe context to fall back to).
+    // Runs fn on the render thread (blocking) since the RHI device is only used there; runs inline if already on it (avoids deadlocking on its own queue), and skips fn entirely if the render thread isn't running (shutdown, no safe context to fall back to).
     static void RunOnRenderThread(std::function<void()> fn) {
         if (std::this_thread::get_id() == renderThreadId) {
             fn();
@@ -357,7 +408,7 @@ public:
     // Raw window access for render-thread callers only (e.g. a UIButton::onClick,
     // which runs from inside renderLoop() via renderCallback -> Render() -> world.Update()).
     // Not locked: window is only ever written on the render thread itself.
-    static OpenGLWindow* GetWindow() { return window; }
+    static AppWindow* GetWindow() { return window; }
 
 private:
     // Loading screen for the first instance that is loading: during its plan, then over its warm-up frames (lighting
@@ -417,6 +468,7 @@ private:
         // ignored the limiter's wait and read "2000 FPS" in menus. That render time is still logged, as "Work": the
         // headroom left under the limit.
         auto statsStart = frameStart;
+        statsHistoryStart = frameStart;
         int statsFrames = 0;            // frame intervals closed since statsStart
         double statsWorstMs = 0.0;      // longest interval in the window (hitches)
         double statsWorkMs = 0.0;       // summed render time (frame start -> after swap, before the wait)
@@ -442,8 +494,10 @@ private:
             }
 
             window->pollEvents();
+            // Every GPU command of this iteration (queued tasks, loading steps, scenes, loading screen) belongs to it.
+            rhi::D().BeginFrame();
 
-            // Run cleanup queued from other threads; this is the only thread with the GL context current.
+            // Run cleanup queued from other threads; this is the only thread that uses the RHI device.
             std::vector<std::function<void()>> tasksToRun;
             {
                 std::lock_guard<std::mutex> lock(windowMutex);
@@ -460,7 +514,7 @@ private:
             }
 
             // Iconified (Alt+Tab out of fullscreen): 0x0 framebuffer, nothing to present. The render callback still runs so
-            // ECS/audio keep advancing (it skips draw systems when minimized); only the swap is skipped.
+            // ECS/audio keep advancing (it skips draw systems when minimized); only the present is skipped.
             const bool minimized = window->isMinimized();
 
             bool anySceneDrawn = false;   // some scene drew this frame (the loading screen's blank phase leaves it be)
@@ -572,7 +626,15 @@ private:
 
             const bool loadOnScreen = DrawLoadingScreen(instances, anySceneDrawn, minimized);
 
-            if (!minimized) window->swapBuffers();
+            if (screenshotAfterS >= 0.0 && !minimized
+                && std::chrono::duration<double>(frameStart - statsHistoryStart).count() >= screenshotAfterS) {
+                SaveBackBufferScreenshot();
+                screenshotAfterS = -1.0;
+                window->close();
+            }
+
+            if (!minimized) rhi::D().Present();
+            else rhi::D().EndFrame();
 
             // Whatever this frame did, the window's events waited for all of it.
             {
@@ -586,7 +648,7 @@ private:
             // Signal-only: NetTFG_Engine::Start() sees IsCloseRequested() and runs shutdown; stopRenderThread() sets threadRunning false once done.
             if (!closeRequested && window->shouldClose()) {
                 closeRequested = true;
-                Debug::Info("ClientWindow") << "Window close requested; waiting for engine shutdown to release GL resources\n";
+                Debug::Info("ClientWindow") << "Window close requested; waiting for engine shutdown to release GPU resources\n";
             }
 
             // Time-based window (not every N frames): an N tied to the FPS limit stopped matching when the limit was
@@ -655,7 +717,7 @@ private:
     }
 };
 
-OpenGLWindow* ClientWindow::window = nullptr;
+AppWindow* ClientWindow::window = nullptr;
 std::mutex ClientWindow::windowMutex;
 std::thread ClientWindow::renderThread;
 std::vector<ClientWindow*> ClientWindow::activeInstances;

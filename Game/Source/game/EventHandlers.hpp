@@ -186,8 +186,10 @@ public:
                 {
                     ship->shieldTicks = 0;
                 }
-                // One-hit kill — emit death immediately
-                else if (isServer)
+                // Otherwise it costs one hit, counted on both sides; GamePositionsDelta carries the result every tick, in
+                // case a client didn't know about a shield. The server announces the death when none are left (health is
+                // already 0 if two bullets land in the same tick: one death is enough).
+                else if (ship->health > 0 && --ship->health == 0 && isServer)
                 {
                     EventEntry deathEvent;
                     deathEvent.event.type = AsteroidEventMask::DEATH;

@@ -7,12 +7,12 @@
 #include "AsteroidsLogic.hpp"
 #include <cmath>
 
-#include "OpenGL/OpenGLIncludes.hpp"
+#include "Render/RenderIncludes.hpp"
 #include "Utils/Input.hpp"
 #include "GameActions.hpp"
-#include "OpenGL/IGameRenderer.hpp"
-#include "OpenGL/IECSGameRenderer.hpp"
-#include "OpenGL/MeshComponent.hpp"
+#include "Render/IGameRenderer.hpp"
+#include "Render/IECSGameRenderer.hpp"
+#include "Render/MeshComponent.hpp"
 #include "ecs/UI/UIButton.hpp"
 #include "ecs/UI/UIImage.hpp"
 #include "ecs/UI/UIText.hpp"
@@ -33,6 +33,7 @@
 #include "RenderSystems/FluidAnimationSystem.hpp"
 #include "RenderSystems/DestroyTimerSystem.hpp"
 #include "RenderSystems/ShieldRenderSystem.hpp"
+#include "RenderSystems/ShipDamageRenderSystem.hpp"
 #include "RenderSystems/AbilityHudSystem.hpp"
 #include "RenderSystems/PlayerNameTagSystem.hpp"
 #include "Explosion.hpp"
@@ -269,7 +270,7 @@ public:
 
     // The match scene cut into load steps; ClientWindow pumps window events and draws the loading screen between them.
     // Weights follow the durations measured in the logs. Labels are what the player reads: nothing names an asset.
-    void BuildECSLoadPlan(LoadPlan& plan, const GameStateBlob& state, OpenGLWindow* window) override {
+    void BuildECSLoadPlan(LoadPlan& plan, const GameStateBlob& state, AppWindow* window) override {
         auto initial = std::make_shared<GameStateBlob>(state);
         plan.Add("Preparando la partida", 0.3f, [this, initial, window]() {
             BeginScene(*initial, window);
@@ -291,7 +292,7 @@ public:
     }
 
     // The same steps back to back.
-    void InitECSRenderer(const GameStateBlob& state, OpenGLWindow* window) override {
+    void InitECSRenderer(const GameStateBlob& state, AppWindow* window) override {
         BeginScene(state, window);
         RegisterSceneComponents();
         PrecompileEffectShaders();
@@ -311,7 +312,7 @@ private:
     AsteroidShooterGameState initState_{};
     ArenaLayout::Layout arena_;
 
-    void BeginScene(const GameStateBlob& state, OpenGLWindow* window) {
+    void BeginScene(const GameStateBlob& state, AppWindow* window) {
         this->window = window;
         std::memcpy(&initState_, state.data, sizeof(AsteroidShooterGameState));
         // Arena geometry comes from ArenaLayout, shared with InitECSLogic: every beam matches its logic entity one to one
@@ -340,6 +341,7 @@ private:
 		world.GetEntityManager().RegisterComponentType<BulletVisual>();
 		world.GetEntityManager().RegisterComponentType<GameStatusText>();
 		world.GetEntityManager().RegisterComponentType<ShieldEffect>();
+		world.GetEntityManager().RegisterComponentType<ShipDamageEmitter>();
 		world.GetEntityManager().RegisterComponentType<GlowMeshPool>();
 		world.GetEntityManager().RegisterComponentType<AbilityHudIcon>();
 		RegisterPauseMenuComponents(world.GetEntityManager());
@@ -403,7 +405,7 @@ private:
 
             world.GetEntityManager().AddComponent<Playable>(
                 player, Playable{ i, MakeZeroInputBlob(), (i == playerId) });
-            world.GetEntityManager().AddComponent<SpaceShip>(player, SpaceShip{ 1, -1, 0, true });
+            world.GetEntityManager().AddComponent<SpaceShip>(player, SpaceShip{ SHIP_MAX_HEALTH, -1, 0, true });
             MeshComponent* shipMesh = world.GetEntityManager().AddComponent<MeshComponent>(
                 player, MeshComponent(new Mesh("ship_low.glb")));
             shipMesh->reflectionProbeVisible = false;   // moves: would stay frozen in the probe captures
@@ -435,6 +437,8 @@ private:
 			audio->loop = true;
 			ApplyArenaAttenuation(*audio);
 			world.GetEntityManager().AddComponent<ThrusterSound>(thrusterSoundEntity, ThrusterSound{ i });
+
+            CreateShipDamageEmitters(world.GetEntityManager(), i);
 
             // Thrusters for this player
             struct ThrusterDef { bool isSmoke; bool isLeft; };
@@ -726,6 +730,7 @@ private:
         world.AddSystem(std::make_unique<BulletRenderSystem>());
         world.AddSystem(std::make_unique<ShieldRenderSystem>());
         world.AddSystem(std::make_unique<LinkThrusterToShipSystem>());
+        world.AddSystem(std::make_unique<ShipDamageRenderSystem>());
         world.AddSystem(std::make_unique<LaserWallRenderSystem>());
         world.AddSystem(std::make_unique<ReflectionProbeRefreshSystem>());   // after the tiles' visibility is updated
 		world.AddSystem(std::make_unique<UpdateListenerTransformSystem>());
@@ -871,7 +876,7 @@ public:
     }
 
 private:
-    OpenGLWindow* window;
+    AppWindow* window;
 };
 
 #endif

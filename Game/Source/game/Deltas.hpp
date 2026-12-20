@@ -30,6 +30,10 @@ struct GamePositionsDelta {
     uint16_t dashCooldown[NUM_PLAYERS];
     uint16_t shieldTicks[NUM_PLAYERS];
     uint16_t shieldCooldown[NUM_PLAYERS];
+
+    // Hits left. Clients also count them from BULLET_COLLIDES, but whether a hit breaks a shield or costs one depends on
+    // the shield they had predicted for that ship, which for other players can be a round trip old.
+    uint8_t health[NUM_PLAYERS];
 };
 
 static_assert(sizeof(GamePositionsDelta) <= 1024, "GamePositionsDelta no longer fits in a DeltaStateBlob");

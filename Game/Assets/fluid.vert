@@ -1,4 +1,4 @@
-#version 430 core
+#version 450
 
 // Same interface as the engine default vertex shader (DefaultShader.hpp), plus a Gerstner-wave displacement of aPos
 // before the world-space/TBN computation so lighting gets a correct normal. Assumes a flat plane in local XZ with +Y
@@ -9,23 +9,24 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUV;
 layout(location = 3) in vec4 aTangent; // xyz = tangent, w = bitangent sign
 
-uniform mat4 uModel;
-uniform mat4 uView;
-uniform mat4 uProjection;
+#include "engine/draw.glsl"   // uModel, uView, uProjection
 
-uniform float uTime;
-// 0 = perfectly flat (e.g. lava barely swelling); bigger = choppier water.
-uniform float uWaveAmplitude;
-uniform float uWaveSpeed;
-// Bigger uWaveScale = larger, slower-looking waves (it divides the wave
-// frequency), smaller = tighter chop.
-uniform float uWaveScale;
+// Named: the fragment shader has a uTime of its own, and members of unnamed blocks share one scope in the whole program.
+layout(set = 2, binding = 2, std140) uniform FluidVertexParams {
+    float uTime;
+    // 0 = perfectly flat (e.g. lava barely swelling); bigger = choppier water.
+    float uWaveAmplitude;
+    float uWaveSpeed;
+    // Bigger uWaveScale = larger, slower-looking waves (it divides the wave
+    // frequency), smaller = tighter chop.
+    float uWaveScale;
+} fluid;
 
-out vec3 vWorldPos;
-out vec2 vUV;
-out vec3 vT;
-out vec3 vB;
-out vec3 vN;
+layout(location = 0) out vec3 vWorldPos;
+layout(location = 1) out vec2 vUV;
+layout(location = 2) out vec3 vT;
+layout(location = 3) out vec3 vB;
+layout(location = 4) out vec3 vN;
 
 // Sum of 4 Gerstner waves in the plane basis (u, v, h) (h = along the normal). Returns the offset and, via dPdu/dPdv,
 // the partial derivatives for an analytic normal (cheaper and more stable than finite differences).
@@ -41,15 +42,15 @@ vec3 GerstnerDisplace(vec2 planeUV, out vec3 dPdu, out vec3 dPdv)
     dPdu = vec3(1.0, 0.0, 0.0);
     dPdv = vec3(0.0, 1.0, 0.0);
 
-    float invScale = 1.0 / max(uWaveScale, 0.0001);
+    float invScale = 1.0 / max(fluid.uWaveScale, 0.0001);
 
     for (int i = 0; i < 4; i++)
     {
         vec2  d     = normalize(dirs[i]);
         float k     = freqs[i] * invScale;
         float w     = d.x * planeUV.x + d.y * planeUV.y;
-        float phase = k * w + speeds[i] * uWaveSpeed * uTime;
-        float a     = amps[i] * uWaveAmplitude;
+        float phase = k * w + speeds[i] * fluid.uWaveSpeed * fluid.uTime;
+        float a     = amps[i] * fluid.uWaveAmplitude;
 
         float s = sin(phase);
         float c = cos(phase);

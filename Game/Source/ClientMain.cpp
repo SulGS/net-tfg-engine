@@ -66,7 +66,9 @@ int main(int argc, char** argv) {
 	}
 
 	// Matchmaker address: --matchmaker host:port overrides matchmaking.cfg (created with defaults if missing).
-	// --gl-debug: OpenGL debug context, driver errors go to the log (same as NETTFG_GL_DEBUG=1).
+	// --gl-debug / --vk-debug: OpenGL debug context or Vulkan validation layers, driver errors go to the log (same as
+	// NETTFG_GL_DEBUG=1 / NETTFG_VK_DEBUG=1; the layers come with the Vulkan SDK).
+	// --renderer=vulkan|opengl: graphics API to try first this launch (default: the settings' choice, Vulkan).
 	// --debug: debug keys on (F1..F5 quality preset, F6 capture per upscaler, F7 capture per preset, F9 freeze scene,
 	// F11 final frame capture,
 	// F12 render dump; see
@@ -79,8 +81,16 @@ int main(int argc, char** argv) {
 				Debug::Error("Client") << "Invalid --matchmaker value, expected host:port\n";
 			}
 		}
-		else if (arg == "--gl-debug") {
-			OpenGLWindow::requestDebugContext(true);
+		else if (arg == "--gl-debug" || arg == "--vk-debug") {
+			AppWindow::requestDebugContext(true);
+		}
+		else if (arg.rfind("--screenshot-after=", 0) == 0) {
+			// Testing aid: saves Render/screenshot_<api>.png after that many seconds and closes.
+			ClientWindow::SetScreenshotAfter(std::atof(arg.c_str() + 19));
+		}
+		else if (arg == "--renderer=vulkan" || arg == "--renderer=opengl") {
+			AppWindow::requestBackend(arg == "--renderer=vulkan" ? rhi::Backend::Vulkan : rhi::Backend::OpenGL);
+			Debug::Info("Client") << arg << ": trying that graphics API first\n";
 		}
 		else if (arg == "--debug") {
 			DebugKeys::Enable();

@@ -1,4 +1,4 @@
-#version 430 core
+#version 450
 
 // Laser shield: an energy bubble around a ship. Pairs with glow_volume.vert, drawn additively (AdditivePass), same canvas
 // as the bolt/charge glows (charge.glb, a UNIT SPHERE scaled to the shield's radius). The shell is a sphere of radius
@@ -7,24 +7,26 @@
 // motif) carried by an energy flow, brighter at grazing angles (fresnel), plus a soft halo just outside the silhouette.
 // Like the walls: a stutter while it is about to run out; and it spins up from the equator and shatters when broken.
 
-in vec3 vLocalPos;
-in vec3 vCamLocal;
+layout(location = 0) in vec3 vLocalPos;
+layout(location = 1) in vec3 vCamLocal;
 
 layout(location = 0) out vec4 FragColor;
 
 // Animated per frame by ShieldRenderSystem
-uniform float uTime;
-uniform float uPower;    // 0..1 spin-up when raised (the shell grows from the equator to the poles)
-uniform float uExpire;   // 0 = plenty of time left .. 1 = about to run out (stutter, like a wall about to energise)
-uniform float uBreak;    // 0 = intact .. 1 = fully shattered (hit by a bullet)
-uniform float uFade;     // 1 = up .. 0 = gone (expired: collapses without shattering)
+layout(set = 2, binding = 1, std140) uniform ShieldParams {
+    float uTime;
+    float uPower;    // 0..1 spin-up when raised (the shell grows from the equator to the poles)
+    float uExpire;   // 0 = plenty of time left .. 1 = about to run out (stutter, like a wall about to energise)
+    float uBreak;    // 0 = intact .. 1 = fully shattered (hit by a bullet)
+    float uFade;     // 1 = up .. 0 = gone (expired: collapses without shattering)
 
-// Set once per Material
-uniform float uSeed;         // desyncs shields from each other
-uniform vec3  uColor;        // shell + halo
-uniform vec3  uHotColor;     // lines, spin-up edge, break flash; HDR
-uniform float uGlowStrength;
-uniform float uCoreStrength;
+    // Set once per Material
+    float uSeed;         // desyncs shields from each other
+    vec3  uColor;        // shell + halo
+    vec3  uHotColor;     // lines, spin-up edge, break flash; HDR
+    float uGlowStrength;
+    float uCoreStrength;
+};
 
 const float SHELL_R = 0.82;
 const float PI      = 3.14159265;
@@ -32,12 +34,15 @@ const float PI      = 3.14159265;
 // -------------------------------------------------------
 // Noise (same helpers as laser_charge.frag / laser_wall.frag)
 // -------------------------------------------------------
+// precise: neighbouring noise cells hash the same corner from different expressions (i, i - 1 + 1), and if a compiler
+// fused multiply-adds differently in each they would disagree: seams along the cells.
 float hash11(float p)
 {
-    p = fract(p * 0.1031);
-    p *= p + 33.33;
-    p *= p + p;
-    return fract(p);
+    precise float q = fract(p * 0.1031);
+    q *= q + 33.33;
+    q *= q + q;
+    q = fract(q);
+    return q;
 }
 
 float valueNoise1(float x)
@@ -50,9 +55,10 @@ float valueNoise1(float x)
 
 float hash13(vec3 p)
 {
-    p = fract(p * 0.1031);
-    p += dot(p, p.zyx + 31.32);
-    return fract((p.x + p.y) * p.z);
+    precise vec3 q = fract(p * 0.1031);
+    q += dot(q, q.zyx + 31.32);
+    precise float h = fract((q.x + q.y) * q.z);
+    return h;
 }
 
 float valueNoise3(vec3 p)

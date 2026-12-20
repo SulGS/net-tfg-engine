@@ -21,9 +21,15 @@
           "version>=": "1.24.0"
         },
         "opengl",
+        "glslang",
         "soil2",
+        "spirv-cross",
+        "spirv-reflect",
         "stb",
         "tinygltf",
+        "volk",
+        "vulkan-headers",
+        "vulkan-memory-allocator",
         "zstd"
       ]
     }

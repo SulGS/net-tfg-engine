@@ -11,8 +11,8 @@
 
 #include "ecs/ecs.hpp"
 #include "ecs/ecs_common.hpp"
-#include "OpenGL/Particles/ParticleEmitterComponent.hpp"
-#include "OpenGL/Particles/ParticlePresets.hpp"
+#include "Render/Particles/ParticleEmitterComponent.hpp"
+#include "Render/Particles/ParticlePresets.hpp"
 #include "Utils/SceneFreeze.hpp"
 #include "Components.hpp"
 

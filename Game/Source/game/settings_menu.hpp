@@ -5,7 +5,7 @@
 // RenderSettings es estado local de la maquina: no entra en el GameStateBlob ni viaja por red.
 // Los widgets son una vista de RenderSettings (SettingsPanelSystem los resincroniza cada frame), nunca una copia.
 
-#include "OpenGL/OpenGLIncludes.hpp"
+#include "Render/RenderIncludes.hpp"
 #include "ecs/ecs.hpp"
 #include "ecs/ecs_common.hpp"
 #include "ecs/UI/UIButton.hpp"
@@ -16,10 +16,10 @@
 #include "ecs/UI/UISlider.hpp"
 #include "ecs/UI/UIDropdown.hpp"
 #include "ecs/ecs_gamelogic.hpp"
-#include "OpenGL/IECSGameRenderer.hpp"
+#include "Render/IECSGameRenderer.hpp"
 #include <openssl/evp.h>
 
-#include "OpenGL/Render pipeline/RenderSettings.hpp"
+#include "Render/Render pipeline/RenderSettings.hpp"
 #include "NetTFG_Engine.hpp"
 #include "Utils/Input.hpp"
 #include "Utils/InputMap.hpp"
@@ -636,7 +636,7 @@ private:
             {
                 const WindowMode mode = static_cast<WindowMode>(idx);
                 RenderSettings::instance().setWindowMode(mode);
-                if (OpenGLWindow* window = ClientWindow::GetWindow())
+                if (AppWindow* window = ClientWindow::GetWindow())
                     window->setWindowMode(mode);
             });
 
@@ -644,7 +644,7 @@ private:
         // monitor, y aqui se muestra esa (bloqueada). La ventana ya no se puede redimensionar a mano, este es el
         // unico sitio donde cambia su tamano.
         {
-            const std::vector<std::pair<int, int>> resolutions = OpenGLWindow::getAvailableResolutions();
+            const std::vector<std::pair<int, int>> resolutions = AppWindow::getAvailableResolutions();
             std::vector<std::string> names;
             for (const auto& r : resolutions)
                 names.push_back(std::to_string(r.first) + "x" + std::to_string(r.second));
@@ -656,7 +656,7 @@ private:
                     const RenderSettings& rs = RenderSettings::instance();
                     int w = rs.getWindowWidth(), h = rs.getWindowHeight();
                     if (rs.getWindowMode() != WindowMode::Windowed)
-                        OpenGLWindow::getMonitorResolution(w, h);
+                        AppWindow::getMonitorResolution(w, h);
                     return SettingsUI::IndexOfNearestResolution(resolutions, w, h);
                 },
                 [resolutions](int idx)
@@ -664,7 +664,7 @@ private:
                     if (idx < 0 || idx >= static_cast<int>(resolutions.size())) return;
                     const auto& r = resolutions[idx];
                     RenderSettings::instance().setWindowResolution(r.first, r.second);
-                    if (OpenGLWindow* window = ClientWindow::GetWindow())
+                    if (AppWindow* window = ClientWindow::GetWindow())
                         window->setWindowedSize(r.first, r.second);
                 });
 
@@ -711,13 +711,23 @@ private:
             if (SettingsWidget* w = em.GetComponent<SettingsWidget>(upscaler))
                 w->enabled = []()
                 {
-                    const OpenGLWindow* window = ClientWindow::GetWindow();
+                    const AppWindow* window = ClientWindow::GetWindow();
                     if (!window) return false;
                     int renderW = 0, renderH = 0;
                     RenderSettings::instance().computeRenderSize(window->getWidth(), window->getHeight(), renderW, renderH);
                     return renderW != window->getWidth() || renderH != window->getHeight();
                 };
         }
+
+        // API grafica. La ventana y todos los recursos se crean para ella al arrancar, asi que el cambio vale para el
+        // siguiente arranque (si la elegida falla, el motor usa la otra).
+        AddChoice(em, data, baseLayer, TAB_CALIDAD, row++, "API gráfica (al reiniciar)",
+            { "Vulkan", "OpenGL" },
+            []() { return RenderSettings::instance().getRenderBackend() == RenderSettings::kRendererOpenGL ? 1 : 0; },
+            [](int idx)
+            {
+                RenderSettings::instance().setRenderBackend(idx == 1 ? RenderSettings::kRendererOpenGL : RenderSettings::kRendererVulkan);
+            });
 
         // RCAS, el paso de nitidez de FSR tras escalar (sin efecto con "Nearest" o "Bilineal").
         AddSlider(em, baseLayer, TAB_CALIDAD, row++, "FSR: nitidez",
@@ -739,7 +749,7 @@ private:
             [](bool v)
             {
                 RenderSettings::instance().setVsyncEnabled(v);
-                if (OpenGLWindow* window = ClientWindow::GetWindow())
+                if (AppWindow* window = ClientWindow::GetWindow())
                     window->setVSync(v);
             });
     }
@@ -1333,7 +1343,7 @@ public:
         // El panel se refresca solo desde RenderSettings en SettingsPanelSystem.
     }
 
-    void InitECSRenderer(const GameStateBlob& state, OpenGLWindow* window) override {
+    void InitECSRenderer(const GameStateBlob& state, AppWindow* window) override {
         this->window = window;
 
         EntityManager& em = world.GetEntityManager();
@@ -1374,7 +1384,7 @@ public:
     }
 
 private:
-    OpenGLWindow* window = nullptr;
+    AppWindow* window = nullptr;
 };
 
 

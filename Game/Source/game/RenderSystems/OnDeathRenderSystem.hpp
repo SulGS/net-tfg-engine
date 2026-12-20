@@ -3,12 +3,12 @@
 #include <string>
 
 #include "ecs/ecs_common.hpp"
-#include "OpenGL/MeshComponent.hpp"
+#include "Render/MeshComponent.hpp"
 #include "ecs/UI/UIButton.hpp"
 #include "ecs/UI/UIElement.hpp"
 #include "ecs/UI/UIText.hpp"
 #include "OpenAL/AudioComponents.hpp"
-#include "OpenGL/Particles/ParticleEmitterComponent.hpp"
+#include "Render/Particles/ParticleEmitterComponent.hpp"
 #include "../Components.hpp"
 #include "../Explosion.hpp"
 #include "GameResult.hpp"

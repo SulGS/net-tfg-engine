@@ -1,4 +1,4 @@
-#version 430 core
+#version 450
 
 // Pairs with laser_wall.frag. laser_beam.glb is a tube along local Z (-1..1) narrowing towards both ends. Its normals
 // are useless for the beam profile, so this exports what the fragment shader needs to rebuild it: beam axis and radial
@@ -8,17 +8,15 @@ layout(location = 0) in vec3 aPos;
 
 // Model matrix and the beam's power/warning/tension/flash/seed: per instance when the beams are batched, uniforms
 // otherwise (engine/instancing.glsl).
-#include "engine/instancing.glsl"
-uniform mat4 uView;
-uniform mat4 uProjection;
+#include "engine/instancing.glsl"   // with uView and uProjection
 
-out vec3  vWorldPos;
-out vec3  vAxisW;    // beam axis (unit, world space)
-out vec3  vRadialW;  // axis -> surface direction (world space, not normalised)
-out float vAlong;    // world-space distance from the beam centre along the axis
-out float vEnd;      // -1..1 along the beam, model space (0 = middle, +-1 = an end)
-flat out vec4 vBeamParams0;
-flat out vec4 vBeamParams1;
+layout(location = 0) out vec3  vWorldPos;
+layout(location = 1) out vec3  vAxisW;    // beam axis (unit, world space)
+layout(location = 2) out vec3  vRadialW;  // axis -> surface direction (world space, not normalised)
+layout(location = 3) out float vAlong;    // world-space distance from the beam centre along the axis
+layout(location = 4) out float vEnd;      // -1..1 along the beam, model space (0 = middle, +-1 = an end)
+layout(location = 5) flat out vec4 vBeamParams0;
+layout(location = 6) flat out vec4 vBeamParams1;
 
 void main()
 {

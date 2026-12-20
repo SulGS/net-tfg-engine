@@ -1,32 +1,37 @@
-#version 430 core
+#version 450
 
 // Shot charge-up: energy gathering into an orb at the muzzle. Pairs with glow_volume.vert, drawn additively (AdditivePass).
 // An analytic density is raymarched inside the unit-sphere canvas: a soft halo, a white-hot core that tightens as the
 // charge builds, and a shell of sparks that CONTRACTS towards the centre.
 
-in vec3 vLocalPos;
-in vec3 vCamLocal;
+layout(location = 0) in vec3 vLocalPos;
+layout(location = 1) in vec3 vCamLocal;
 
 layout(location = 0) out vec4 FragColor;
 
 // Animated per frame by ChargingBulletRenderSystem
-uniform float uTime;
-uniform float uProgress;  // 0..1 across the charge (the last frame is 1)
+layout(set = 2, binding = 1, std140) uniform ChargeParams {
+    float uTime;
+    float uProgress;  // 0..1 across the charge (the last frame is 1)
 
-// Set once per Material
-uniform float uSeed;
-uniform vec3  uColor;      // halo and sparks
-uniform vec3  uHotColor;   // core, HDR
-uniform float uGlowStrength;
-uniform float uCoreStrength;
+    // Set once per Material
+    float uSeed;
+    vec3  uColor;      // halo and sparks
+    vec3  uHotColor;   // core, HDR
+    float uGlowStrength;
+    float uCoreStrength;
+};
 
 const int STEPS = 12;
 
+// precise: neighbouring noise cells hash the same corner from different expressions (i, i - 1 + 1), and if a compiler
+// fused multiply-adds differently in each they would disagree: seams along the cells.
 float hash13(vec3 p)
 {
-    p = fract(p * 0.1031);
-    p += dot(p, p.zyx + 31.32);
-    return fract((p.x + p.y) * p.z);
+    precise vec3 q = fract(p * 0.1031);
+    q += dot(q, q.zyx + 31.32);
+    precise float h = fract((q.x + q.y) * q.z);
+    return h;
 }
 
 float valueNoise3(vec3 p)

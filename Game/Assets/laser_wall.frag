@@ -1,50 +1,55 @@
-#version 430 core
+#version 450
 
 // Emissive beam for the arena's laser walls/spokes (pairs with laser_wall.vert), drawn additively (SRC_ALPHA, ONE): never
 // lit or opaque, the tube is just a canvas and HDR output drives bloom. Look: profile fading to 0 at the silhouette, gaussian
 // halo, wandering white filament, shimmer. uIntensity drives brightness AND width; uWarning/uWarnTension = amber stutter preview.
 
-in vec3  vWorldPos;
-in vec3  vAxisW;
-in vec3  vRadialW;
-in float vAlong;
-in float vEnd;
+layout(location = 0) in vec3  vWorldPos;
+layout(location = 1) in vec3  vAxisW;
+layout(location = 2) in vec3  vRadialW;
+layout(location = 3) in float vAlong;
+layout(location = 4) in float vEnd;
 
 layout(location = 0) out vec4 FragColor;
 
 // The additive pass only sets this one (plus uModel/uView/uProjection) — no
 // texture units are bound, see RenderSystem::AdditivePass.
-uniform vec3 uCameraPos;
-
-// Shared by every beam, set per frame by LaserWallRenderSystem
-uniform float uTime;
-
 // Per beam (MeshComponent::instanceParams, driven by LaserWallRenderSystem), passed through by laser_wall.vert:
 // all the beams share one Material and are drawn in one instanced call.
-flat in vec4 vBeamParams0;   // x = power, y = warning, z = warn tension, w = flash
-flat in vec4 vBeamParams1;   // x = seed
+layout(location = 5) flat in vec4 vBeamParams0;   // x = power, y = warning, z = warn tension, w = flash
+layout(location = 6) flat in vec4 vBeamParams1;   // x = seed
 #define uIntensity   vBeamParams0.x   // 0 = off .. 1 = fully energised
 #define uWarning     vBeamParams0.y   // 0..1 blend towards the warning look
 #define uWarnTension vBeamParams0.z   // 0..1 over the warning window: stutter goes from mostly-off to mostly-on
 #define uFlash       vBeamParams0.w   // 1 the instant the beam energises, decays to 0
 #define uSeed        vBeamParams1.x   // desyncs walls from each other
 
-// Set once per Material
-uniform vec3  uBeamColor;    // halo, normal state
-uniform vec3  uWarnColor;    // halo, warning state
-uniform vec3  uHotColor;     // filament, HDR
-uniform float uGlowStrength;
-uniform float uCoreStrength;
+layout(set = 2, binding = 1, std140) uniform BeamParams {
+    vec3 uCameraPos;
+
+    // Shared by every beam, set per frame by LaserWallRenderSystem
+    float uTime;
+
+    // Set once per Material
+    vec3  uBeamColor;    // halo, normal state
+    vec3  uWarnColor;    // halo, warning state
+    vec3  uHotColor;     // filament, HDR
+    float uGlowStrength;
+    float uCoreStrength;
+};
 
 // -------------------------------------------------------
 // Noise (same helpers as lava.frag, plus a 1D variant)
 // -------------------------------------------------------
+// precise: neighbouring noise cells hash the same corner from different expressions (i, i - 1 + 1), and if a compiler
+// fused multiply-adds differently in each they would disagree: seams along the cells.
 float hash11(float p)
 {
-    p = fract(p * 0.1031);
-    p *= p + 33.33;
-    p *= p + p;
-    return fract(p);
+    precise float q = fract(p * 0.1031);
+    q *= q + 33.33;
+    q *= q + q;
+    q = fract(q);
+    return q;
 }
 
 float valueNoise1(float x)
@@ -57,9 +62,10 @@ float valueNoise1(float x)
 
 float hash21(vec2 p)
 {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
+    precise vec2 q = fract(p * vec2(123.34, 456.21));
+    q += dot(q, q + 45.32);
+    precise float h = fract(q.x * q.y);
+    return h;
 }
 
 float valueNoise(vec2 p)

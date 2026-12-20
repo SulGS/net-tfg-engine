@@ -42,6 +42,17 @@ project "GameClient"
       linkoptions { "-Wl,-rpath,'$$ORIGIN'" }
       links
       {
+         -- Shaders (RHI/Shaders): GLSL -> SPIR-V -> GLSL for OpenGL, reflection; and the Vulkan loader. Each before what it needs.
+         "spirv-cross-glsl",
+         "spirv-cross-core",
+         "SPIRV",
+         "glslang",
+         "MachineIndependent",
+         "GenericCodeGen",
+         "OSDependent",
+         "glslang-default-resource-limits",
+         "spirv-reflect-static",
+         "volk",
          "freetype",
          "png16",
          "brotlidec",

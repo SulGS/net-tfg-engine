@@ -6,7 +6,7 @@
 #include "Utils/FontManager.hpp"
 #include "Utils/Utf8.hpp"
 #include "Utils/Debug/Debug.hpp"
-#include "OpenGL/OpenGLIncludes.hpp"
+#include "Render/RenderIncludes.hpp"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -20,19 +20,17 @@ class WorldTextRenderSystem : public ISystem {
 public:
     WorldTextRenderSystem() {
         drawsFrame = true;
-        InitGL();
+        InitGPU();
     }
 
     ~WorldTextRenderSystem() override {
-        if (vbo) glDeleteBuffers(1, &vbo);
-        if (vao) glDeleteVertexArrays(1, &vao);
-        if (program) glDeleteProgram(program);
+        rhi::Release(pipeline);
     }
 
     void SetFontManager(const FontManager* fontManager) { fonts = fontManager; }
 
     void Update(EntityManager& entityManager, std::vector<EventEntry>& events, bool isServer, float deltaTime) override {
-        if (!fonts || !program) return;
+        if (!fonts || !pipeline) return;
 
         Camera* camera = nullptr;
         auto camQuery = entityManager.CreateQuery<Camera, Transform>();
@@ -51,28 +49,8 @@ public:
         auto textQuery = entityManager.CreateQuery<WorldText, Transform>();
         if (textQuery.Count() == 0) return;
 
-        const GLboolean depthTest = glIsEnabled(GL_DEPTH_TEST);
-        const GLboolean blend = glIsEnabled(GL_BLEND);
-        const GLboolean cull = glIsEnabled(GL_CULL_FACE);
-        GLint blendSrcRGB, blendDstRGB, blendSrcAlpha, blendDstAlpha;
-        glGetIntegerv(GL_BLEND_SRC_RGB, &blendSrcRGB);
-        glGetIntegerv(GL_BLEND_DST_RGB, &blendDstRGB);
-        glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendSrcAlpha);
-        glGetIntegerv(GL_BLEND_DST_ALPHA, &blendDstAlpha);
-
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);   // viewport left by RenderSystem's last pass: the whole window
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_CULL_FACE);                // a non-billboard text may be seen from behind
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-        glUseProgram(program);
-        glUniformMatrix4fv(locViewProjection, 1, GL_FALSE, glm::value_ptr(viewProjection));
-        glUniform1i(locTexture, 0);
-        glActiveTexture(GL_TEXTURE0);
-        glBindVertexArray(vao);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-
+        rhi::Device& d = rhi::D();
+        bool passOpen = false;
         for (auto [entity, text, transform] : textQuery) {
             if (!text->visible || text->text.empty() || text->height <= 0.0f) continue;
             if (!fonts->HasFont(text->fontName)) continue;
@@ -90,45 +68,41 @@ public:
 
             const int glyphCount = BuildGlyphs(*text, anchor, right, up);
             if (glyphCount == 0) continue;
+            const rhi::BufferSlice vertexSlice = d.AllocTransient(vertices.data(), vertices.size() * sizeof(float));
+            if (!passOpen) {
+                rhi::RenderPassDesc pass;
+                pass.name = "WorldText";
+                rhi::ColorTarget target;
+                target.texture = d.BackBuffer();
+                pass.colors = { target };
+                d.BeginRenderPass(pass);
+                d.SetPipeline(pipeline);
+                passOpen = true;
+            }
 
             if (text->shadowColor.a > 0.0f) {
-                const float d = text->shadowOffset * text->height;
-                DrawGlyphs(glyphCount, text->shadowColor, (right - up) * d);
+                const float offset = text->shadowOffset * text->height;
+                DrawGlyphs(viewProjection, vertexSlice, glyphCount, text->shadowColor, (right - up) * offset);
             }
-            DrawGlyphs(glyphCount, text->color, glm::vec3(0.0f));
+            DrawGlyphs(viewProjection, vertexSlice, glyphCount, text->color, glm::vec3(0.0f));
         }
-
-        glBindVertexArray(0);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glUseProgram(0);
-
-        if (depthTest) glEnable(GL_DEPTH_TEST);
-        if (cull) glEnable(GL_CULL_FACE);
-        if (!blend) glDisable(GL_BLEND);
-        glBlendFuncSeparate(blendSrcRGB, blendDstRGB, blendSrcAlpha, blendDstAlpha);
+        if (passOpen) d.EndRenderPass();
     }
 
 private:
     static constexpr int FLOATS_PER_VERTEX = 5;   // vec3 position + vec2 uv
-    static constexpr int FLOATS_PER_GLYPH = 6 * FLOATS_PER_VERTEX;
 
     const FontManager* fonts = nullptr;
 
-    GLuint program = 0;
-    GLuint vao = 0;
-    GLuint vbo = 0;
-    size_t vboCapacityGlyphs = 0;
-    GLint locViewProjection = -1;
-    GLint locColor = -1;
-    GLint locOffset = -1;
-    GLint locTexture = -1;
+    // std140, both stages.
+    struct TextPass { glm::mat4 viewProjection; glm::vec4 color; glm::vec3 offset; float pad = 0.0f; };
+    rhi::Pipeline pipeline;
 
-    // Built by BuildGlyphs for the current text: its vertices (also uploaded to vbo) and the font's atlas.
+    // Built by BuildGlyphs for the current text: its vertices and the font's atlas.
     std::vector<float> vertices;
-    GLuint atlasTexture = 0;
+    rhi::Texture atlasTexture;
 
-    // Lays the text out in world space and uploads it; returns how many glyph quads it produced.
+    // Lays the text out in world space; returns how many glyph quads it produced.
     int BuildGlyphs(const WorldText& text, const glm::vec3& anchor, const glm::vec3& right, const glm::vec3& up) {
         vertices.clear();
         const Font* font = fonts->GetFont(text.fontName);
@@ -177,13 +151,6 @@ private:
             ++glyphCount;
         }
 
-        if (glyphCount == 0) return 0;
-
-        if (glyphCount > vboCapacityGlyphs) {
-            vboCapacityGlyphs = std::max(glyphCount, vboCapacityGlyphs * 2);
-            glBufferData(GL_ARRAY_BUFFER, vboCapacityGlyphs * FLOATS_PER_GLYPH * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
-        }
-        glBufferSubData(GL_ARRAY_BUFFER, 0, vertices.size() * sizeof(float), vertices.data());
         return static_cast<int>(glyphCount);
     }
 
@@ -192,23 +159,28 @@ private:
     }
 
     // The whole text in one draw: every glyph of the font is in its atlas.
-    void DrawGlyphs(int glyphCount, const glm::vec4& color, const glm::vec3& worldOffset) {
-        glUniform4fv(locColor, 1, glm::value_ptr(color));
-        glUniform3fv(locOffset, 1, glm::value_ptr(worldOffset));
-        glBindTexture(GL_TEXTURE_2D, atlasTexture);
-        glDrawArrays(GL_TRIANGLES, 0, glyphCount * 6);
+    void DrawGlyphs(const glm::mat4& viewProjection, const rhi::BufferSlice& vertexSlice, int glyphCount, const glm::vec4& color,
+        const glm::vec3& worldOffset) {
+        rhi::Device& d = rhi::D();
+        d.SetConstants(rhi::ConstantSlot::Draw, TextPass{ viewProjection, color, worldOffset });
+        d.SetResources(rhi::kSetResources, { rhi::BindEntry::Tex(0, atlasTexture) });
+        d.SetVertexBuffer(0, vertexSlice);
+        d.Draw(0, glyphCount * 6);
     }
 
-    void InitGL() {
+    void InitGPU() {
         const char* vs = R"(
-#version 330 core
+#version 450
 layout (location = 0) in vec3 aPos;
 layout (location = 1) in vec2 aTexCoord;
 
-uniform mat4 uViewProjection;
-uniform vec3 uOffset;   // world-space shift of the whole text (drop shadow)
+layout(set = 2, binding = 0, std140) uniform Pass {
+    mat4 uViewProjection;
+    vec4 uColor;
+    vec3 uOffset;   // world-space shift of the whole text (drop shadow)
+};
 
-out vec2 TexCoord;
+layout(location = 0) out vec2 TexCoord;
 
 void main() {
     gl_Position = uViewProjection * vec4(aPos + uOffset, 1.0);
@@ -216,72 +188,31 @@ void main() {
 }
 )";
         const char* fs = R"(
-#version 330 core
-in vec2 TexCoord;
-out vec4 FragColor;
+#version 450
+layout(location = 0) in vec2 TexCoord;
+layout(location = 0) out vec4 FragColor;
 
-uniform sampler2D uGlyph;   // single channel coverage (FontManager)
-uniform vec4 uColor;
+layout(set = 1, binding = 0) uniform sampler2D uGlyph;   // single channel coverage (FontManager)
+layout(set = 2, binding = 0, std140) uniform Pass {
+    mat4 uViewProjection;
+    vec4 uColor;
+    vec3 uOffset;   // world-space shift of the whole text (drop shadow)
+};
 
 void main() {
     FragColor = vec4(uColor.rgb, uColor.a * texture(uGlyph, TexCoord).r);
 }
 )";
-        const GLuint v = Compile(vs, GL_VERTEX_SHADER);
-        const GLuint f = Compile(fs, GL_FRAGMENT_SHADER);
-        if (v && f) {
-            program = glCreateProgram();
-            glAttachShader(program, v);
-            glAttachShader(program, f);
-            glLinkProgram(program);
-            GLint ok = 0;
-            glGetProgramiv(program, GL_LINK_STATUS, &ok);
-            if (!ok) {
-                char log[512];
-                glGetProgramInfoLog(program, sizeof(log), nullptr, log);
-                Debug::Error("WorldTextRenderSystem") << "Link failed: " << log << "\n";
-                glDeleteProgram(program);
-                program = 0;
-            }
-        }
-        if (v) glDeleteShader(v);
-        if (f) glDeleteShader(f);
-
-        if (program) {
-            locViewProjection = glGetUniformLocation(program, "uViewProjection");
-            locColor = glGetUniformLocation(program, "uColor");
-            locOffset = glGetUniformLocation(program, "uOffset");
-            locTexture = glGetUniformLocation(program, "uGlyph");
-        }
-
-        glGenVertexArrays(1, &vao);
-        glGenBuffers(1, &vbo);
-        glBindVertexArray(vao);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        vboCapacityGlyphs = 64;
-        glBufferData(GL_ARRAY_BUFFER, vboCapacityGlyphs * FLOATS_PER_GLYPH * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, FLOATS_PER_VERTEX * sizeof(float), (void*)0);
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, FLOATS_PER_VERTEX * sizeof(float), (void*)(3 * sizeof(float)));
-        glBindVertexArray(0);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-    }
-
-    static GLuint Compile(const char* source, GLenum type) {
-        GLuint shader = glCreateShader(type);
-        glShaderSource(shader, 1, &source, nullptr);
-        glCompileShader(shader);
-        GLint ok = 0;
-        glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
-        if (!ok) {
-            char log[512];
-            glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
-            Debug::Error("WorldTextRenderSystem") << "Shader compile failed: " << log << "\n";
-            glDeleteShader(shader);
-            return 0;
-        }
-        return shader;
+        rhi::GraphicsPipelineDesc p;
+        p.program = rhi::D().CreateProgram({ { rhi::ShaderStage::Vertex, vs }, { rhi::ShaderStage::Fragment, fs } }, {}, "WorldText");
+        p.ownsProgram = true;
+        p.vertices = { { { 0, 0, rhi::VertexFormat::Float3, 0 }, { 1, 0, rhi::VertexFormat::Float2, 3 * sizeof(float) } },
+                       { { 0, FLOATS_PER_VERTEX * sizeof(float), false } } };
+        p.state.blend = true;                  // SrcAlpha, OneMinusSrcAlpha
+        p.state.cull = rhi::CullMode::None;    // a non-billboard text may be seen from behind
+        p.targets = rhi::TargetFormats::Color(rhi::Format::RGBA8);
+        p.debugName = "WorldText";
+        pipeline = rhi::D().CreateGraphicsPipeline(p);
     }
 };
 

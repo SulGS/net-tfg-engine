@@ -3,7 +3,7 @@
 
 #include "ecs/ecs_common.hpp"
 #include <string>
-#include "OpenGL/OpenGLIncludes.hpp"
+#include "Render/RenderIncludes.hpp"
 
 // Horizontal alignment of text inside a rectangle
 enum class UITextAlign {

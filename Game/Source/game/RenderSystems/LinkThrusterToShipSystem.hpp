@@ -4,7 +4,7 @@
 #include <glm/glm.hpp>
 
 #include "ecs/ecs_common.hpp"
-#include "OpenGL/Particles/ParticleEmitterComponent.hpp"
+#include "Render/Particles/ParticleEmitterComponent.hpp"
 #include "../Components.hpp"
 
 class LinkThrusterToShipSystem : public ISystem

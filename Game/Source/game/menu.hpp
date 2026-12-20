@@ -1,18 +1,18 @@
 #ifndef START_SCREEN_GAME
 #define START_SCREEN_GAME
 
-#include "OpenGL/OpenGLIncludes.hpp"
+#include "Render/RenderIncludes.hpp"
 #include "netcode/netcode_common.hpp"
 #include <memory>
 #include <cstring>
 #include "Utils/Input.hpp"
-#include "OpenGL/IGameRenderer.hpp"
+#include "Render/IGameRenderer.hpp"
 #include <math.h>
 #include <cmath>
 #include "ecs/ecs.hpp"
 #include "ecs/ecs_gamelogic.hpp"
 #include "ecs/ecs_common.hpp"
-#include "OpenGL/IECSGameRenderer.hpp"
+#include "Render/IECSGameRenderer.hpp"
 #include "ecs/UI/UIButton.hpp"
 #include "ecs/UI/UIImage.hpp"
 #include "ecs/UI/UIText.hpp"
@@ -353,7 +353,7 @@ public:
     }
 
 
-    void InitECSRenderer(const GameStateBlob& state, OpenGLWindow* window) override {
+    void InitECSRenderer(const GameStateBlob& state, AppWindow* window) override {
         this->window = window;
         StartScreenGameState s;
         std::memcpy(&s, state.data, sizeof(StartScreenGameState));
@@ -445,8 +445,11 @@ public:
             element->layer = 10;
 
             UIText* version = em.AddComponent<UIText>(versionText, UIText{});
-            // Launched with --debug (debug keys on): said next to the version, to see at a glance that the flag took.
-            version->text = "v" + GameVersion::Get() + (DebugKeys::Enabled() ? "  Debug" : "");
+            version->text = "v" + GameVersion::Get();
+            // Launched with --debug (debug keys on): said next to the version, to see at a glance that the flag took, with
+            // the graphics backend really running (not the setting: the engine falls back to the other one on failure).
+            if (DebugKeys::Enabled())
+                version->text += std::string("  Debug  ") + rhi::BackendName(rhi::D().Info().backend);
             version->fontSize = 12.0f;
             version->SetColor(1.0f, 1.0f, 1.0f, 0.6f);
             version->SetFont("default");
@@ -611,7 +614,7 @@ public:
     }
 
 private:
-    OpenGLWindow* window;
+    AppWindow* window;
 };
 
 #endif

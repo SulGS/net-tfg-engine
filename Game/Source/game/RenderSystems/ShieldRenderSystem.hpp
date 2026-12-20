@@ -3,7 +3,7 @@
 #include <algorithm>
 
 #include "ecs/ecs_common.hpp"
-#include "OpenGL/MeshComponent.hpp"
+#include "Render/MeshComponent.hpp"
 #include "Utils/SceneFreeze.hpp"
 #include "OpenAL/AudioComponents.hpp"
 #include "../Components.hpp"

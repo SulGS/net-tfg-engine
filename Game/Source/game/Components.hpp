@@ -227,6 +227,11 @@ inline float DashSpeed(int ticksLeft, float cruiseSpeed)
 inline constexpr int   SHIELD_TICKS = 5 * TICKS_PER_SECOND;
 inline constexpr int   SHIELD_COOLDOWN_TICKS = 30 * TICKS_PER_SECOND;
 
+// Bullet hits a ship takes before it's destroyed. Walls and the void still kill at once, whatever is left.
+inline constexpr int SHIP_MAX_HEALTH = 3;
+inline constexpr int SHIP_SMOKE_HEALTH = 2;   // smokes with this many hits left or fewer (ShipDamageRenderSystem)
+inline constexpr int SHIP_FIRE_HEALTH = 1;    // and burns with this many
+
 class SpaceShip : public IComponent {
 public:
 	int health;
@@ -248,7 +253,7 @@ public:
 	int shieldTicks = 0;      // > 0 while the shield is up
 	int shieldCooldown = 0;   // ticks until it can be raised again (counts once it's down)
 
-	SpaceShip() : health(1), isShooting(false), remainingShootFrames(0), shootCooldown(0), isAlive(true), isMovingForward(false), shipInclination(0), shipZRotation(0), velX(0.0f), velY(0.0f), angularVel(0.0f) {}
+	SpaceShip() : health(SHIP_MAX_HEALTH), isShooting(false), remainingShootFrames(0), shootCooldown(0), isAlive(true), isMovingForward(false), shipInclination(0), shipZRotation(0), velX(0.0f), velY(0.0f), angularVel(0.0f) {}
 	SpaceShip(int h, int rsf, int cd, bool al) : health(h), isShooting(false), remainingShootFrames(rsf), shootCooldown(cd), isAlive(al), isMovingForward(false), shipInclination(0), shipZRotation(0), velX(0.0f), velY(0.0f), angularVel(0.0f) {}
 };
 
@@ -293,6 +298,15 @@ public:
 	int lastTicks = 0;       // shieldTicks seen last frame, to tell a break from an expiry
 	ShieldEffect() {}
 	ShieldEffect(int pid) : playerId(pid) {}
+};
+
+// Render-only: smoke or fire emitter of a damaged ship, switched on and off by ShipDamageRenderSystem.
+class ShipDamageEmitter : public IComponent {
+public:
+	int playerId = -1;
+	bool isFire = false;
+	ShipDamageEmitter() {}
+	ShipDamageEmitter(int pid, bool fire) : playerId(pid), isFire(fire) {}
 };
 
 // Render-only tag + state for the HUD icons of the local player's abilities (AbilityHudSystem).

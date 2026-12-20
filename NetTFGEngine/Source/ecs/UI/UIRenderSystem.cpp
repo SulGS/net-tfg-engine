@@ -6,22 +6,24 @@
 #include "Utils/AssetManager.hpp"
 #include "Utils/Utf8.hpp"
 
-// The whole UI is drawn through ONE program from one dynamic vertex buffer: solid quads, images and text glyphs are
-// all quads with a colour and a mode, appended in painter's order and drawn together until the texture or the clip
-// rectangle changes (UIRenderSystem::Flush). It used to be a draw (and a glBufferSubData and several
-// glGetUniformLocation) per glyph and per quad: hundreds to thousands of draws in the settings menu.
+// The whole UI is drawn through ONE pipeline from one vertex buffer: solid quads, images and text glyphs are all quads
+// with a colour and a mode, appended in painter's order and drawn together until the texture or the clip rectangle
+// changes (UIRenderSystem::Flush). It used to be a draw (and an upload and several uniform lookups) per glyph and per
+// quad: hundreds to thousands of draws in the settings menu.
 const char* uiBatchVertexShader = R"(
-#version 330 core
+#version 450
 layout (location = 0) in vec2 aPos;
 layout (location = 1) in vec2 aTexCoord;
 layout (location = 2) in vec4 aColor;
 layout (location = 3) in float aMode;   // 0 = solid colour, 1 = RGBA image, 2 = glyph (coverage in R)
 
-uniform mat4 uProjection;
+layout(set = 2, binding = 0, std140) uniform Pass {
+    mat4 uProjection;
+};
 
-out vec2 TexCoord;
-out vec4 Color;
-flat out int Mode;
+layout(location = 0) out vec2 TexCoord;
+layout(location = 1) out vec4 Color;
+layout(location = 2) flat out int Mode;
 
 void main() {
     gl_Position = uProjection * vec4(aPos, 0.0, 1.0);
@@ -32,13 +34,13 @@ void main() {
 )";
 
 const char* uiBatchFragmentShader = R"(
-#version 330 core
-in vec2 TexCoord;
-in vec4 Color;
-flat in int Mode;
-out vec4 FragColor;
+#version 450
+layout(location = 0) in vec2 TexCoord;
+layout(location = 1) in vec4 Color;
+layout(location = 2) flat in int Mode;
+layout(location = 0) out vec4 FragColor;
 
-uniform sampler2D uTexture;
+layout(set = 1, binding = 0) uniform sampler2D uTexture;
 
 void main() {
     if (Mode == 1)      FragColor = texture(uTexture, TexCoord) * Color;
@@ -59,15 +61,13 @@ UIRenderSystem::UIRenderSystem(int refWidth, int refHeight)
     , fontManager(std::make_unique<FontManager>())
 {
     drawsFrame = true;
-    InitializeShaders();
-    InitializeBatch();
+    InitializePipeline();
     UpdateProjection();
 }
 
 UIRenderSystem::~UIRenderSystem() {
-    glDeleteVertexArrays(1, &batchVAO);
-    glDeleteBuffers(1, &batchVBO);
-    glDeleteProgram(batchProgram);
+    rhi::Release(pipeline);
+    rhi::Release(whiteTexture);
 }
 
 bool UIRenderSystem::LoadFont(const std::string& fontName, const std::string& fontPath, unsigned int fontSize, bool quiet) {
@@ -75,18 +75,9 @@ bool UIRenderSystem::LoadFont(const std::string& fontName, const std::string& fo
 }
 
 void UIRenderSystem::Update(EntityManager& entityManager, std::vector<EventEntry>& events, bool isServer, float deltaTime) {
-    GLboolean depthTest = glIsEnabled(GL_DEPTH_TEST);
-    GLboolean blend = glIsEnabled(GL_BLEND);
-    GLint blendSrc, blendDst;
-    glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendSrc);
-    glGetIntegerv(GL_BLEND_DST_ALPHA, &blendDst);
-
-    glDisable(GL_DEPTH_TEST);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-    batchTexture = 0;
     batchVertices.clear();
+    batches.clear();
+    current = Batch{};
 
     std::vector<std::tuple<Entity, UIElement*, int>> uiElements;
 
@@ -198,13 +189,7 @@ void UIRenderSystem::Update(EntityManager& entityManager, std::vector<EventEntry
     }
 
     Flush();
-    glUseProgram(0);
-
-    if (depthTest) glEnable(GL_DEPTH_TEST);
-    else glDisable(GL_DEPTH_TEST);
-
-    if (!blend) glDisable(GL_BLEND);
-    glBlendFunc(blendSrc, blendDst);
+    DrawBatches();
 }
 
 void UIRenderSystem::UpdateScreenSize(int width, int height) {
@@ -227,40 +212,33 @@ void UIRenderSystem::OnMouseUp(float x, float y) {
     mouseDown = false;
 }
 
-void UIRenderSystem::InitializeShaders() {
-    batchProgram = CreateShaderProgram();
-    locBatchProjection = glGetUniformLocation(batchProgram, "uProjection");
-    locBatchTexture = glGetUniformLocation(batchProgram, "uTexture");
-}
+void UIRenderSystem::InitializePipeline() {
+    rhi::GraphicsPipelineDesc d;
+    d.program = rhi::D().CreateProgram({ { rhi::ShaderStage::Vertex, uiBatchVertexShader },
+                                         { rhi::ShaderStage::Fragment, uiBatchFragmentShader } }, {}, "UI");
+    d.ownsProgram = true;
+    d.vertices.attributes = {
+        { 0, 0, rhi::VertexFormat::Float2, 0 },
+        { 1, 0, rhi::VertexFormat::Float2, 2 * sizeof(float) },
+        { 2, 0, rhi::VertexFormat::Float4, 4 * sizeof(float) },
+        { 3, 0, rhi::VertexFormat::Float1, 8 * sizeof(float) },
+    };
+    d.vertices.bindings = { { 0, kFloatsPerVertex * sizeof(float), false } };
+    d.state.blend = true;   // SrcAlpha, OneMinusSrcAlpha
+    d.state.cull = rhi::CullMode::None;
+    d.targets = rhi::TargetFormats::Color(rhi::Format::RGBA8);
+    d.debugName = "UI";
+    pipeline = rhi::D().CreateGraphicsPipeline(d);
 
-void UIRenderSystem::InitializeBatch() {
-    glGenVertexArrays(1, &batchVAO);
-    glGenBuffers(1, &batchVBO);
-
-    glBindVertexArray(batchVAO);
-    glBindBuffer(GL_ARRAY_BUFFER, batchVBO);
-    batchCapacityVertices = 6 * 1024;
-    glBufferData(GL_ARRAY_BUFFER, batchCapacityVertices * kFloatsPerVertex * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
-
-    const GLsizei stride = kFloatsPerVertex * sizeof(float);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, (void*)0);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, (void*)(2 * sizeof(float)));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, (void*)(4 * sizeof(float)));
-    glEnableVertexAttribArray(3);
-    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, stride, (void*)(8 * sizeof(float)));
-
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
+    const uint8_t white[4] = { 255, 255, 255, 255 };
+    whiteTexture = rhi::CreateTexture2D(rhi::Format::RGBA8, 1, 1, 1, rhi::SamplerDesc::NearestClamp(), rhi::PixelFormat::RGBA8, white, "UIWhite");
 }
 
 void UIRenderSystem::PushQuad(const glm::vec2& p0, const glm::vec2& p1, const glm::vec2& uv0, const glm::vec2& uv1,
-    const glm::vec4& color, GLuint texture, float mode) {
-    // A different texture can't share the draw: send what is queued first. Solid quads fit any batch.
-    if (texture && batchTexture && texture != batchTexture) Flush();
-    if (texture) batchTexture = texture;
+    const glm::vec4& color, rhi::Texture texture, float mode) {
+    // A different texture can't share the draw: a new run. Solid quads fit any.
+    if (texture && current.texture && texture != current.texture) Flush();
+    if (texture) current.texture = texture;
 
     // Two triangles, (p0, uv0) = top-left corner, (p1, uv1) = bottom-right.
     const float v[6][4] = {
@@ -272,28 +250,35 @@ void UIRenderSystem::PushQuad(const glm::vec2& p0, const glm::vec2& p1, const gl
 }
 
 void UIRenderSystem::Flush() {
-    if (batchVertices.empty()) return;
-    const size_t count = batchVertices.size() / kFloatsPerVertex;
+    current.count = batchVertices.size() / kFloatsPerVertex - current.first;
+    if (current.count > 0) batches.push_back(current);
+    current.first = batchVertices.size() / kFloatsPerVertex;
+    current.texture = {};
+}
 
-    glUseProgram(batchProgram);
-    glUniformMatrix4fv(locBatchProjection, 1, GL_FALSE, glm::value_ptr(projection));
-    glUniform1i(locBatchTexture, 0);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, batchTexture);
+void UIRenderSystem::DrawBatches() {
+    if (batches.empty() || !pipeline) return;
+    rhi::Device& d = rhi::D();
+    const rhi::BufferSlice vertices = d.AllocTransient(batchVertices.data(), batchVertices.size() * sizeof(float));
+    const rhi::TextureDesc* window = d.GetTextureDesc(d.BackBuffer());
+    const int w = window ? window->width : 1, h = window ? window->height : 1;
 
-    glBindVertexArray(batchVAO);
-    glBindBuffer(GL_ARRAY_BUFFER, batchVBO);
-    if (count > batchCapacityVertices) batchCapacityVertices = std::max(count, batchCapacityVertices * 2);
-    // Orphaned every time: the previous batch may still be in flight.
-    glBufferData(GL_ARRAY_BUFFER, batchCapacityVertices * kFloatsPerVertex * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, batchVertices.size() * sizeof(float), batchVertices.data());
-    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(count));
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-
-    batchVertices.clear();
-    batchTexture = 0;
+    rhi::RenderPassDesc pass;
+    pass.name = "UI";
+    rhi::ColorTarget target;
+    target.texture = d.BackBuffer();
+    pass.colors = { target };
+    d.BeginRenderPass(pass);
+    d.SetPipeline(pipeline);
+    d.SetConstants(rhi::ConstantSlot::Draw, projection);
+    d.SetVertexBuffer(0, vertices);
+    for (const Batch& b : batches) {
+        d.SetResources(rhi::kSetResources, { rhi::BindEntry::Tex(0, b.texture ? b.texture : whiteTexture) });
+        if (b.clipped) d.SetScissor(b.clip[0], b.clip[1], b.clip[2], b.clip[3]);
+        else           d.SetScissor(0, 0, w, h);
+        d.Draw(static_cast<int>(b.first), static_cast<int>(b.count));
+    }
+    d.EndRenderPass();
 }
 
 UIRenderSystem::TextLine UIRenderSystem::LayoutText(const Font& font, const std::string& text, float scale) const {
@@ -329,7 +314,7 @@ float UIRenderSystem::PushTextLine(const TextLine& line, float cursorX, float ba
 void UIRenderSystem::UpdateProjection() {
     // Ortho over reference dimensions. The GPU viewport stretches reference-space
     // geometry to fill the actual screen automatically.
-    projection = glm::ortho(0.0f, (float)refWidth, (float)refHeight, 0.0f, -1.0f, 1.0f);
+    projection = glm::orthoRH_ZO(0.0f, (float)refWidth, (float)refHeight, 0.0f, -1.0f, 1.0f);
 }
 
 void UIRenderSystem::RenderUIImage(const UIElement* element, const UIImage* image) {
@@ -422,7 +407,7 @@ void UIRenderSystem::RenderUIButton(Entity entity, const UIElement* element, con
 }
 
 void UIRenderSystem::RenderQuad(const glm::vec2& position, const glm::vec2& size,
-    const glm::vec4& color, GLuint textureID,
+    const glm::vec4& color, rhi::Texture textureID,
     const glm::vec4& uvRect) {
     // uvRect: xy = offset, zw = size of the texture's part shown (UIImage::uvRect); the quad's top edge shows v = y + w
     // (images are uploaded bottom row first).
@@ -573,24 +558,27 @@ void UIRenderSystem::RenderScrollBar(const UIElement* element, const UIScrollVie
 
 void UIRenderSystem::BeginClip(const glm::vec4& refRect) {
     Flush();   // what is queued was meant for the previous clip state
-    // Reference space -> the current viewport (the projection stretches reference space over it), GL's y going up.
-    GLint vp[4];
-    glGetIntegerv(GL_VIEWPORT, vp);
-    const float sx = static_cast<float>(vp[2]) / static_cast<float>(refWidth);
-    const float sy = static_cast<float>(vp[3]) / static_cast<float>(refHeight);
+    // Reference space -> the window (the projection stretches reference space over it), y going up.
+    const rhi::TextureDesc* window = rhi::D().GetTextureDesc(rhi::D().BackBuffer());
+    const int w = window ? window->width : 1, h = window ? window->height : 1;
+    const float sx = static_cast<float>(w) / static_cast<float>(refWidth);
+    const float sy = static_cast<float>(h) / static_cast<float>(refHeight);
 
-    const int x0 = vp[0] + static_cast<int>(std::floor(refRect.x * sx));
-    const int x1 = vp[0] + static_cast<int>(std::ceil((refRect.x + refRect.z) * sx));
-    const int y0 = vp[1] + vp[3] - static_cast<int>(std::ceil((refRect.y + refRect.w) * sy));
-    const int y1 = vp[1] + vp[3] - static_cast<int>(std::floor(refRect.y * sy));
+    const int x0 = static_cast<int>(std::floor(refRect.x * sx));
+    const int x1 = static_cast<int>(std::ceil((refRect.x + refRect.z) * sx));
+    const int y0 = h - static_cast<int>(std::ceil((refRect.y + refRect.w) * sy));
+    const int y1 = h - static_cast<int>(std::floor(refRect.y * sy));
 
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0));
+    current.clipped = true;
+    current.clip[0] = x0;
+    current.clip[1] = y0;
+    current.clip[2] = std::max(0, x1 - x0);
+    current.clip[3] = std::max(0, y1 - y0);
 }
 
 void UIRenderSystem::EndClip() {
     Flush();
-    glDisable(GL_SCISSOR_TEST);
+    current.clipped = false;
 }
 
 void UIRenderSystem::RenderBorder(const glm::vec2& position, const glm::vec2& size,
@@ -807,42 +795,4 @@ void UIRenderSystem::RenderUIDropdownList(const UIElement* element, const UIDrop
         RenderQuad(glm::vec2(thumb.x, thumb.y), glm::vec2(thumb.z, thumb.w),
             dropdown->scrollbarColor * alpha);
     }
-}
-
-GLuint UIRenderSystem::CompileShader(const char* source, GLenum type) {
-    GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 1, &source, nullptr);
-    glCompileShader(shader);
-
-    GLint success;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetShaderInfoLog(shader, 512, nullptr, infoLog);
-        Debug::Info("UISystem") << "UI Shader compilation failed: " << infoLog << "\n";
-    }
-
-    return shader;
-}
-
-GLuint UIRenderSystem::CreateShaderProgram() {
-    GLuint vertexShader = CompileShader(uiBatchVertexShader, GL_VERTEX_SHADER);
-    GLuint fragmentShader = CompileShader(uiBatchFragmentShader, GL_FRAGMENT_SHADER);
-
-    GLuint program = glCreateProgram();
-    glAttachShader(program, vertexShader);
-    glAttachShader(program, fragmentShader);
-    glLinkProgram(program);
-
-    GLint success;
-    glGetProgramiv(program, GL_LINK_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetProgramInfoLog(program, 512, nullptr, infoLog);
-        Debug::Info("UISystem") << "UI shader linking failed: " << infoLog << "\n";
-    }
-
-    glDeleteShader(vertexShader);
-    glDeleteShader(fragmentShader);
-    return program;
 }

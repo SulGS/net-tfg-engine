@@ -6,7 +6,7 @@
 #include "ecs/ecs.hpp"
 #include "ecs/UI/UIElement.hpp"
 #include "ecs/UI/UIText.hpp"
-#include "OpenGL/Render pipeline/RenderSettings.hpp"
+#include "Render/Render pipeline/RenderSettings.hpp"
 #include "netcode/client_window.hpp"
 #include "Client-Server/NetworkStats.hpp"
 

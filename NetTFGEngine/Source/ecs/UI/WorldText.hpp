@@ -2,7 +2,7 @@
 #define WORLDTEXT_HPP
 
 #include "ecs/ecs_common.hpp"
-#include "OpenGL/OpenGLIncludes.hpp"
+#include "Render/RenderIncludes.hpp"
 #include <string>
 
 // Text placed in the world, at its entity's Transform, instead of on the screen like UIText: it moves with the entity

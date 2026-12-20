@@ -1,7 +1,7 @@
 ﻿#pragma once
 
 #include "ecs/ecs_common.hpp"
-#include "OpenGL/MeshComponent.hpp"
+#include "Render/MeshComponent.hpp"
 #include "Utils/SceneFreeze.hpp"
 #include "../Components.hpp"
 

@@ -11,7 +11,7 @@
 #include "UIDropdown.hpp"
 #include "UIScrollView.hpp"
 #include "Utils/FontManager.hpp"
-#include "OpenGL/OpenGLIncludes.hpp"
+#include "Render/RenderIncludes.hpp"
 #include <map>
 #include <string>
 #include <memory>
@@ -46,28 +46,29 @@ private:
 
     std::unique_ptr<FontManager> fontManager;
 
-    // One program and one stream buffer for the whole UI (see uiBatchVertexShader in the .cpp).
+    // One pipeline for the whole UI (see uiBatchVertexShader in the .cpp). The quads of the frame pile up in
+    // batchVertices; `batches` says which texture and clip rectangle each run of them uses. All drawn at the end of
+    // Update, in one pass over the window.
     static constexpr int kFloatsPerVertex = 9;   // vec2 pos, vec2 uv, vec4 colour, float mode
-    GLuint batchProgram = 0;
-    GLint  locBatchProjection = -1;
-    GLint  locBatchTexture = -1;
-    GLuint batchVAO = 0, batchVBO = 0;
-    size_t batchCapacityVertices = 0;
-    std::vector<float> batchVertices;   // queued quads, in painter's order
-    GLuint batchTexture = 0;            // the texture they use (0 = none yet: solid quads only)
+    struct Batch { size_t first = 0, count = 0; rhi::Texture texture; bool clipped = false; int clip[4] = {}; };
+    rhi::Pipeline pipeline;
+    rhi::Texture whiteTexture;          // for batches of solid quads only, which don't sample it
+    std::vector<float> batchVertices;   // painter's order
+    std::vector<Batch> batches;
+    Batch current;                      // the run being filled: its texture (null = none yet) and clip
 
     // Orthographic.
     glm::mat4 projection;
 
-    void InitializeShaders();
-    void InitializeBatch();
+    void InitializePipeline();
     void UpdateProjection();
 
     // Queues a quad from p0 (top-left) to p1 with uv0/uv1 at those corners. mode: 0 solid, 1 image, 2 glyph.
     void PushQuad(const glm::vec2& p0, const glm::vec2& p1, const glm::vec2& uv0, const glm::vec2& uv1,
-        const glm::vec4& color, GLuint texture, float mode);
-    // Draws everything queued (on a texture change, a clip change and at the end of the frame).
+        const glm::vec4& color, rhi::Texture texture, float mode);
+    // Closes the current run (on a texture change, a clip change and at the end of the frame).
     void Flush();
+    void DrawBatches();
 
     // A string decoded once: its glyphs and metrics at `scale`.
     struct TextLine {
@@ -94,7 +95,7 @@ private:
     void BeginClip(const glm::vec4& refRect);
     void EndClip();
     void RenderQuad(const glm::vec2& position, const glm::vec2& size,
-        const glm::vec4& color, GLuint textureID = 0,
+        const glm::vec4& color, rhi::Texture textureID = {},
         const glm::vec4& uvRect = glm::vec4(0, 0, 1, 1));
     void RenderBorder(const glm::vec2& position, const glm::vec2& size,
         const glm::vec4& color, float thickness);
@@ -114,9 +115,6 @@ private:
     void UpdateButton(Entity entity, UIElement* element, UIButton* button);
     Entity hoveredButton;
     Entity pressedButton;
-
-    GLuint CompileShader(const char* source, GLenum type);
-    GLuint CreateShaderProgram();
 };
 
 #endif // UIRENDERSYSTEM_HPP

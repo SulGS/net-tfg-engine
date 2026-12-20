@@ -5,7 +5,7 @@
 #include <unordered_set>
 
 #include "ecs/ecs_common.hpp"
-#include "OpenGL/MeshComponent.hpp"
+#include "Render/MeshComponent.hpp"
 #include "Utils/SceneFreeze.hpp"
 #include "../Components.hpp"
 #include "LaserVisuals.hpp"

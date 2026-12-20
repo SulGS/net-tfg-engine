@@ -12,7 +12,7 @@ FontManager::FontManager() {
 
 FontManager::~FontManager() {
     for (auto& [fontName, font] : fonts) {
-        if (font.atlas) glDeleteTextures(1, &font.atlas);
+        rhi::Release(font.atlas);
     }
 
     FT_Done_FreeType(ft);
@@ -55,7 +55,7 @@ bool FontManager::LoadFont(const std::string& fontName, const std::string& fontP
         Character& ch = font.glyphs[c];
         ch.size = glm::ivec2(b.w, b.h);
         ch.bearing = glm::ivec2(face->glyph->bitmap_left, face->glyph->bitmap_top);
-        ch.advance = static_cast<GLuint>(face->glyph->advance.x);
+        ch.advance = static_cast<uint32_t>(face->glyph->advance.x);
         font.present[c] = true;
         bitmaps.push_back(std::move(b));
     };
@@ -90,16 +90,8 @@ bool FontManager::LoadFont(const std::string& fontName, const std::string& fontP
                 atlas.begin() + static_cast<ptrdiff_t>(place[i].y + row) * atlasW + place[i].x);
     }
 
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glGenTextures(1, &font.atlas);
-    glBindTexture(GL_TEXTURE_2D, font.atlas);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, atlasW, atlasH, 0, GL_RED, GL_UNSIGNED_BYTE, atlas.data());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    font.atlas = rhi::CreateTexture2D(rhi::Format::R8, atlasW, atlasH, 1, rhi::SamplerDesc::LinearClamp(),
+        rhi::PixelFormat::R8, atlas.data(), "FontAtlas");
 
     font.atlasWidth = atlasW;
     font.atlasHeight = atlasH;

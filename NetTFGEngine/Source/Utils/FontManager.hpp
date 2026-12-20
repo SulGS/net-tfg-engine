@@ -2,10 +2,10 @@
 #define FONTMANAGER_HPP
 
 #ifdef NETTFG_HEADLESS
-#error "Utils/FontManager.hpp is client-only (OpenGL/GLFW/OpenAL/FreeType/SOIL): headless targets (NetTFGEngineCore, GameServer) must not include it"
+#error "Utils/FontManager.hpp is client-only (RHI/FreeType): headless targets (NetTFGEngineCore, GameServer) must not include it"
 #endif
 
-#include <GL/glew.h>
+#include "RHI/RHI.hpp"
 #include <glm/glm.hpp>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -14,17 +14,17 @@
 #include <string>
 
 struct Character {
-    GLuint textureID;   // The font's atlas (the same texture for every glyph of a font)
+    rhi::Texture textureID;   // The font's atlas (the same texture for every glyph of a font)
     glm::ivec2 size;    // Size of glyph
     glm::ivec2 bearing; // Offset from baseline to left/top of glyph
-    GLuint advance;     // Horizontal offset to advance to next glyph
+    uint32_t advance;   // Horizontal offset to advance to next glyph
     glm::vec4 uv;       // Its rectangle in the atlas: u0, v0 (glyph top-left), u1, v1 (bottom-right)
 };
 
 // One loaded font: every glyph in ONE texture (the atlas), so a whole string, or a whole UI, draws in one call instead
 // of one draw and one texture bind per glyph. Glyphs are U+0000-U+00FF (ASCII + Latin-1), indexed directly.
 struct Font {
-    GLuint atlas = 0;
+    rhi::Texture atlas;
     int atlasWidth = 0;
     int atlasHeight = 0;
     float capHeight = 48.0f;   // loaded height of 'H' (or 'A'): what UIText::fontSize and WorldText::height scale to

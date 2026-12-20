@@ -1,7 +1,7 @@
 #pragma once
 
 #ifdef NETTFG_HEADLESS
-#error "Utils/AssetManager.hpp is client-only (OpenGL/GLFW/OpenAL/FreeType/SOIL): headless targets (NetTFGEngineCore, GameServer) must not include it"
+#error "Utils/AssetManager.hpp is client-only (RHI/GLFW/OpenAL/FreeType): headless targets (NetTFGEngineCore, GameServer) must not include it"
 #endif
 #include <unordered_map>
 #include <string>
@@ -22,6 +22,7 @@
 #include <thread>
 #include <chrono>
 #include "Utils/Debug/Debug.hpp"
+#include "RHI/RHI.hpp"
 
 #include <AL/al.h>
 #include <openssl/evp.h>
@@ -42,7 +43,7 @@ struct BinData {
     uint64_t dataOffset = 0; // offset to start of actual asset data
 };
 
-struct TextureID { GLuint value; };
+struct TextureID { rhi::Texture value; };
 struct AudioBuffer { ALuint value; };   // mono (downmixed): for positional sources
 // Same WAV with its channels kept (mono or stereo): for non-positional playback such as music. A separate type, so a
 // file can be loaded both ways without one handle overwriting the other.
@@ -51,7 +52,7 @@ struct ShaderSource {
     std::string code;
 };
 // The asset's file bytes, undecoded, for loaders that parse a format themselves (e.g. cube map faces decoded to float
-// by RenderSystem: the TextureID path goes through SOIL straight to an 8-bit, DXT-compressed texture).
+// by RenderSystem: the TextureID path decodes straight to an 8-bit, DXT-compressed texture).
 struct BlobData {
     std::shared_ptr<const std::vector<uint8_t>> bytes;
 };
@@ -67,26 +68,24 @@ struct Vertex {
 struct SubMeshRange {
     uint32_t indexOffset;   // starting index in EBO
     uint32_t indexCount;    // number of indices
-    GLuint   diffuseTex = 0;  // baseColor        (RGBA)
-    GLuint   normalTex = 0;  // tangent-space     (RGB)
-    GLuint   mrTex = 0;  // G=roughness B=metallic
-    GLuint   occlusionTex = 0;  // R=AO
-    GLuint   emissiveTex = 0;  // RGB emissive (sRGB)
-    GLuint   factorsUBO = 0;   // glTF material factors + alpha mode (Render pipeline/MaterialFactors.hpp)
+    rhi::Texture diffuseTex;    // baseColor        (RGBA)
+    rhi::Texture normalTex;     // tangent-space     (RGB)
+    rhi::Texture mrTex;         // G=roughness B=metallic
+    rhi::Texture occlusionTex;  // R=AO
+    rhi::Texture emissiveTex;   // RGB emissive (sRGB)
+    rhi::Buffer  factorsUBO;    // glTF material factors + alpha mode (Render pipeline/MaterialFactors.hpp)
+    rhi::BindGroup surface;     // the textures and factors above as one bind group (Render/MeshSurfaces.hpp)
     int      alphaMode = 0;    // MaterialFactors::AlphaMode, also in the UBO: which passes draw this submesh
 };
 
 struct MeshBuffer {
-    GLuint VAO = 0;
-    GLuint VBO = 0;
-    GLuint EBO = 0;
+    rhi::Buffer      VBO;
+    rhi::Buffer      EBO;
     std::vector<SubMeshRange> subMeshes; // multi-primitive support
     // Local-space bounding sphere of the vertices (for culling, e.g. point light shadow casters). Radius < 0 = unknown:
     // never culled.
     glm::vec3 boundsCenter{ 0.0f };
     float     boundsRadius = -1.0f;
-    // The VAO has the per-instance attributes (InstancedVariant.hpp), so instanced draws can use it.
-    bool      instanceAttribs = false;
     // Some submesh is alpha-tested (MASK: the shadow passes then need its albedo) / alpha-blended (BLEND: drawn in
     // RenderSystem::TransparentPass, not in the opaque passes).
     bool      hasMaskedSubMesh = false;
@@ -340,7 +339,7 @@ public:
         }
         else if constexpr (std::is_same_v<Handle, TextureID>)
         {
-            if (h.value == 0)
+            if (!h.value)
             {
                 Debug::Error("AssetManager") << "Invalid TextureID for asset: " << key << "\n";
                 return std::nullopt;

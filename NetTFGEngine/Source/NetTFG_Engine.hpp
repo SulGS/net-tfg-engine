@@ -1,7 +1,7 @@
 ﻿#pragma once
 
 #ifdef NETTFG_HEADLESS
-#error "NetTFG_Engine.hpp is client-only (OpenGL/GLFW/OpenAL/FreeType/SOIL): headless targets (NetTFGEngineCore, GameServer) must not include it"
+#error "NetTFG_Engine.hpp is client-only (RHI/GLFW/OpenAL/FreeType): headless targets (NetTFGEngineCore, GameServer) must not include it"
 #endif
 #include <unordered_map>
 #include <set>
@@ -20,15 +20,15 @@
 #include "Utils/AssetManager.hpp"
 #include "Utils/Debug/SystemInfo.hpp"
 
-#include <SOIL2/SOIL2.h>
 
 #define TINYGLTF_IMPLEMENTATION
 #define TINYGLTF_NO_STB_IMAGE_WRITE
 
 #include <tiny_gltf.h>
 
-#include "OpenGL/Render pipeline/RenderSettings.hpp"
-#include "OpenGL/MeshBufferLoader.hpp"
+#include "Render/Render pipeline/RenderSettings.hpp"
+#include "Render/MeshBufferLoader.hpp"
+#include "Render/TextureLoader.hpp"
 
 
 class NetTFG_Engine {
@@ -96,12 +96,12 @@ public:
             // CloseClient() releases every mesh/texture/shader the client's ECS holds (on the render thread), dropping AssetManager ref-counts to 0; must run before unloadBin() or it sees refCount > 0 and leaks the bin.
             client->CloseClient();
 
-            // unloadBin() runs each freed asset's GL destroyer inline, so it must happen on the render thread, same as CloseClient()'s ReleaseECSAssets().
-            // glFinish around it like IECSGameRenderer::ReleaseECSAssets(): nothing in flight may use what gets deleted.
+            // unloadBin() runs each freed asset's GPU destroyer inline, so it must happen on the render thread, same as CloseClient()'s ReleaseECSAssets().
+            // GPU idle around it like IECSGameRenderer::ReleaseECSAssets(): nothing in flight may use what gets deleted.
             ClientWindow::RunOnRenderThread([client]() {
-                glFinish();
+                if (rhi::Get()) rhi::D().Finish();
                 AssetManager::instance().unloadBin(client->binName);
-                glFinish();
+                if (rhi::Get()) rhi::D().Finish();
                 });
         }
 
@@ -319,20 +319,7 @@ private:
             [](PreparedMesh& prepared) { return MeshBufferLoader::FinishMeshBuffer(prepared); },
 
             // Destroyer
-            [](MeshBuffer buffer)
-            {
-                for (auto& sm : buffer.subMeshes) {
-                    if (sm.diffuseTex)   glDeleteTextures(1, &sm.diffuseTex);
-                    if (sm.normalTex)    glDeleteTextures(1, &sm.normalTex);
-                    if (sm.mrTex)        glDeleteTextures(1, &sm.mrTex);
-                    if (sm.occlusionTex) glDeleteTextures(1, &sm.occlusionTex);
-                    if (sm.emissiveTex)  glDeleteTextures(1, &sm.emissiveTex);
-                    if (sm.factorsUBO)   glDeleteBuffers(1, &sm.factorsUBO);
-                }
-                if (buffer.EBO) glDeleteBuffers(1, &buffer.EBO);
-                if (buffer.VBO) glDeleteBuffers(1, &buffer.VBO);
-                if (buffer.VAO) glDeleteVertexArrays(1, &buffer.VAO);
-            });
+            [](MeshBuffer buffer) { MeshBufferLoader::DestroyMeshBuffer(buffer); });
         // Textures again at the current settings, in place (AssetManager::reloadLoaded<MeshBuffer>(), after a preset change).
         AssetManager::instance().registerReloader<MeshBuffer>(
             [](MeshBuffer& buffer, const uint8_t* data, size_t size) {
@@ -394,47 +381,15 @@ private:
         );
 
         AssetManager::instance().registerType<TextureID>(
+            // DXT-compressed with a CPU mip chain (Render/TextureLoader.hpp): no NTSC_SAFE_RGB clamp (black became 0.063,
+            // which HDR-tinted additive sprites turn into visible squares), and small enough for a 2 GB GPU.
             [](const uint8_t* data, size_t size) -> TextureID
             {
-
-                TextureID texture;
-                texture.value = 0;
-
-                // No NTSC_SAFE_RGB (clamps to 16..235: black became 0.063, which HDR-tinted additive sprites turn into
-                // visible squares). DXT stays: SOIL pads to power-of-two sizes, so the 4000^2 explosion sheet is a
-                // 4096^2 texture, ~85 MB with mips uncompressed vs ~21 MB as DXT5 — too much for a 2 GB GPU.
-                GLuint textureID = SOIL_load_OGL_texture_from_memory(
-                    data,
-                    static_cast<int>(size),
-                    SOIL_LOAD_AUTO,
-                    SOIL_CREATE_NEW_ID,
-                    SOIL_FLAG_MIPMAPS | SOIL_FLAG_INVERT_Y | SOIL_FLAG_COMPRESS_TO_DXT
-                );
-
-                if (textureID == 0) {
-                    Debug::Error("AssetManager")
-                        << "SOIL2 failed to load texture from memory: "
-                        << SOIL_last_result() << "\n";
-                    return texture;
-                }
-
-                glBindTexture(GL_TEXTURE_2D, textureID);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-                Debug::Info("AssetManager")
-                    << "Successfully loaded texture from memory (ID: " << textureID << ")\n";
-
-                texture.value = textureID;
-
-                return texture;
+                return TextureID{ TextureLoader::LoadCompressed2D(data, size) };
             },
             [](TextureID texture)
             {
-                if (texture.value != 0)
-                    glDeleteTextures(1, &(texture.value));
+                rhi::Release(texture.value);
             }
         );
 

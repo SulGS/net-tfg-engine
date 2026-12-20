@@ -5,9 +5,9 @@
 #include <glm/glm.hpp>
 
 #include "ecs/ecs_common.hpp"
-#include "OpenGL/MeshComponent.hpp"
-#include "OpenGL/Material.hpp"
-#include "OpenGL/Mesh.hpp"
+#include "Render/MeshComponent.hpp"
+#include "Render/Material.hpp"
+#include "Render/Mesh.hpp"
 
 // ---- Laser shot + charge-up visuals ---- Volumetric glows raymarched inside a UNIT SPHERE canvas (charge.glb), drawn
 // additively; the entity scale stretches it into a long ellipsoid (bolt) or a sphere (orb). See glow_volume.vert.

@@ -1,13 +1,13 @@
-#version 430 core
+#version 450
 
 // Pairs with fluid.vert (low/slow uWaveAmplitude for a molten swell). Reuses DefaultShader.hpp's SSBO/UBO layout,
-// texture units and BRDF/shadow code verbatim — same reasoning as water.frag's header.
+// bindings and BRDF/shadow code verbatim — same reasoning as water.frag's header.
 
-in vec3 vWorldPos;
-in vec2 vUV;
-in vec3 vT;
-in vec3 vB;
-in vec3 vN;
+layout(location = 0) in vec3 vWorldPos;
+layout(location = 1) in vec2 vUV;
+layout(location = 2) in vec3 vT;
+layout(location = 3) in vec3 vB;
+layout(location = 4) in vec3 vN;
 
 #ifndef GBUFFER_PASS // the GBuffer variant writes the engine's GBuffer instead, see GBufferVariant.hpp
 layout(location = 0) out vec4 FragColor;
@@ -16,28 +16,30 @@ layout(location = 0) out vec4 FragColor;
 // Units 0-4 are the PBR texture maps (albedo, normal, metal/rough, occlusion,
 // emissive); lava has none, so it doesn't declare them. Mesh::draw() checks which
 // of them a shader has and only binds those.
-uniform samplerCubeArray uShadowCubeArray; // unit 5
-uniform samplerCubeArrayShadow uShadowCubeArrayCmp; // unit 8 - same cubemap array, depth-compare sampler (hardware PCF)
-uniform sampler2DArrayShadow uDirShadowMap; // unit 6 - directional light cascades, depth-compare sampler (hardware PCF)
-uniform sampler2DArray uDirShadowDepth;      // unit 9 - same cascades, raw depth (PCSS blocker search)
-uniform sampler2D        uSSAOTex;         // unit 7 — screen-space AO, reduced res (all 1.0 when SSAO is off)
+layout(set = 0, binding = 6) uniform samplerCubeArray uShadowCubeArray;
+layout(set = 0, binding = 7) uniform samplerCubeArrayShadow uShadowCubeArrayCmp; // same cubemap array, depth-compare sampler (hardware PCF)
+layout(set = 0, binding = 9) uniform sampler2DArrayShadow uDirShadowMap; // directional light cascades, depth-compare sampler (hardware PCF)
+layout(set = 0, binding = 8) uniform sampler2DArray uDirShadowDepth;      // same cascades, raw depth (PCSS blocker search)
+layout(set = 0, binding = 10) uniform sampler2D uSSAOTex;         // screen-space AO, reduced res (all 1.0 when SSAO is off)
 
 #include "engine/frame.glsl"   // uCameraPos, uShadowCount, uLightCount, uShadowRes, uShadowSamples, uDirShadowRes, uSSAOScale...
 
 // -------------------------------------------------------
 // Lava look (set once per Material)
 // -------------------------------------------------------
-uniform float uTime;
-uniform vec3  uRockColor;      // cooled crust
-uniform vec3  uCrackColor;     // warm rim around a crack, not yet emissive
-uniform vec3  uHotColor;       // emissive core of a crack
-uniform float uEmissiveStrength;
+layout(set = 2, binding = 1, std140) uniform LavaParams {
+    float uTime;
+    vec3  uRockColor;      // cooled crust
+    vec3  uCrackColor;     // warm rim around a crack, not yet emissive
+    vec3  uHotColor;       // emissive core of a crack
+    float uEmissiveStrength;
+};
 
 struct PointLight {
     vec4 posRadius;
     vec4 colorIntensity;
 };
-layout(std430, binding = 0) readonly buffer LightBuffer { PointLight lights[]; };
+layout(set = 0, binding = 2, std430) readonly buffer LightBuffer { PointLight lights[]; };
 
 struct ShadowData {
     mat4  lightSpaceMatrices[6];
@@ -46,9 +48,9 @@ struct ShadowData {
     float sourceRadius;   // light size for PCSS
     int   pad;
 };
-layout(std430, binding = 1) readonly buffer ShadowBuf { ShadowData shadows[]; };
+layout(set = 0, binding = 3, std430) readonly buffer ShadowBuf { ShadowData shadows[]; };
 
-layout(std140, binding = 2) uniform DirLightBlock {
+layout(set = 0, binding = 1, std140) uniform DirLightBlock {
     vec4 uDirLightDirIntensity;
     vec4 uDirLightColorEnabled;
     mat4 uDirLightSpaceMatrices[4]; // per-cascade ortho VP (world -> NDC)
@@ -211,7 +213,7 @@ float ShadowPCSS(int shadowIdx, vec3 lightPos, float farPlane, float sourceRadiu
     float penumbraWorld = sourceRadius * (receiverDist - blockerDist) / blockerDist;
     float filterRadius  = clamp(penumbraWorld / receiverDist, texelAngle * 1.5, searchRadius);
 
-    // 3) PCF: each tap is a hardware bilinear comparison (unit 8), so even few texels give a smooth edge.
+    // 3) PCF: each tap is a hardware bilinear comparison, so even few texels give a smooth edge.
     float shadow = 0.0;
     for (int i = 0; i < kPCFSamples; i++)
     {
@@ -244,7 +246,8 @@ const float kDirOccluderReach = 20.0;
 vec3 DirShadowCoord(int c, vec3 p)
 {
     vec4 ls = uDirLightSpaceMatrices[c] * vec4(p, 1.0);
-    return ls.xyz / ls.w * 0.5 + 0.5;
+    vec3 ndc = ls.xyz / ls.w;
+    return vec3(ndc.xy * 0.5 + 0.5, ndc.z);
 }
 
 float DirShadowCascade(int c, vec3 Ng, float NdotL, float phi)
@@ -422,11 +425,14 @@ vec3 CalcDirLight(vec3 N, vec3 V,
 // Procedural surface — this is the only part that differs from the default shader
 // -------------------------------------------------------
 
+// precise: neighbouring noise cells hash the same corner from different expressions (i, i - 1 + 1), and if a compiler
+// fused multiply-adds differently in each they would disagree: seams along the cells.
 float hash21(vec2 p)
 {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
+    precise vec2 q = fract(p * vec2(123.34, 456.21));
+    q += dot(q, q + 45.32);
+    precise float h = fract(q.x * q.y);
+    return h;
 }
 
 float valueNoise(vec2 p)

@@ -4,7 +4,7 @@
 #include "ecs/ecs_common.hpp"
 #include <string>
 #include <functional>
-#include "OpenGL/OpenGLIncludes.hpp"
+#include "Render/RenderIncludes.hpp"
 #include "Utils/Utf8.hpp"
 
 enum class TextFieldState {

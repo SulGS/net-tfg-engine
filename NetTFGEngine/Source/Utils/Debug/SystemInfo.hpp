@@ -5,7 +5,7 @@
 // Per OS:  Windows - registry (OS name/version, CPU name), Win32 (cores, memory, locale).
 //          Linux   - /etc/os-release, uname, /proc/cpuinfo (+ device-tree model on ARM boards), /proc/meminfo.
 //          other   - uname + sysconf only.
-// The GPU and the display are logged by the client when the window/GL context exist (OpenGLWindow), not here: the
+// The GPU and the display are logged by the client when the window/GL context exist (AppWindow), not here: the
 // headless server has neither.
 
 #include "Debug.hpp"

@@ -393,7 +393,7 @@ public:
             s->isMovingForward[i] = false;
             s->shipInclination[i] = 0;
             s->shootCooldown[i] = 0;
-            s->health[i] = 1;
+            s->health[i] = SHIP_MAX_HEALTH;
             s->alive[i] = true;
 
             s->dashTicks[i] = 0;
@@ -437,7 +437,7 @@ public:
             t->setPosition(glm::vec3(s->posX[i], s->posY[i], 0.0f));
             t->setRotation(glm::vec3(0.0f, 0.0f, s->rot[i]));
             world.GetEntityManager().AddComponent<Playable>(player, Playable{ i, MakeZeroInputBlob(), (i == playerId ? true : false) });
-            world.GetEntityManager().AddComponent<SpaceShip>(player, SpaceShip{ 1, -1, 0, true });
+            world.GetEntityManager().AddComponent<SpaceShip>(player, SpaceShip{ SHIP_MAX_HEALTH, -1, 0, true });
 
             if (isServer)
             {

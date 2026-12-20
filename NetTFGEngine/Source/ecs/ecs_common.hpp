@@ -1,4 +1,4 @@
-﻿#ifndef ECS_COMMON_H
+#ifndef ECS_COMMON_H
 #define ECS_COMMON_H
 
 #include "netcode/netcode_common.hpp"
@@ -187,6 +187,7 @@ struct EnvironmentSkyComponent : public IComponent {
     float     intensity = 1.0f;
     glm::vec3 upAxis = glm::vec3(0.0f, 1.0f, 0.0f);   // world direction the cube map's +Y (its "up") is turned to
     float     rotationDegrees = 0.0f;                  // then spun this much around that axis
+    bool      drawBackground = true;                   // skybox: seen wherever the frame has no geometry (else black)
 
     // faces = <base>_px<ext>, <base>_nx<ext>, <base>_py<ext>, <base>_ny<ext>, <base>_pz<ext>, <base>_nz<ext>.
     void setFaces(const std::string& base, const std::string& ext)
@@ -394,9 +395,10 @@ private:
 
     void updateProjectionMatrix() {
         if (projectionType == ProjectionType::PERSPECTIVE) {
-            projectionMatrix = glm::perspective(glm::radians(fov), aspectRatio, nearPlane, farPlane);
+            // Clip z in [0, w] (Vulkan, D3D, Metal): depth 0 at the near plane.
+            projectionMatrix = glm::perspectiveRH_ZO(glm::radians(fov), aspectRatio, nearPlane, farPlane);
         } else {
-            projectionMatrix = glm::ortho(orthoLeft, orthoRight, orthoBottom, orthoTop, nearPlane, farPlane);
+            projectionMatrix = glm::orthoRH_ZO(orthoLeft, orthoRight, orthoBottom, orthoTop, nearPlane, farPlane);
         }
     }
 };

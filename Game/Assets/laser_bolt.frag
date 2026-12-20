@@ -1,34 +1,39 @@
-#version 430 core
+#version 450
 
 // Laser shot: plasma bolt with white-hot core, coloured halo and turbulent tail. Pairs with glow_volume.vert, drawn
 // additively (AdditivePass). Canvas: unit sphere stretched along local +X (flight direction), x from -1 (tail end) to +1;
 // the head sits at HEAD_X (collision box). An analytic density (head, tail, filament) is raymarched to read as a volume.
 
-in vec3 vLocalPos;
-in vec3 vCamLocal;
+layout(location = 0) in vec3 vLocalPos;
+layout(location = 1) in vec3 vCamLocal;
 
 layout(location = 0) out vec4 FragColor;
 
 // Animated per frame by BulletRenderSystem
-uniform float uTime;
-uniform float uAge;   // seconds since the bullet appeared (spawn flash + ramp-up)
-uniform float uFade;  // 1 = alive .. 0 = about to expire (dissipates instead of vanishing)
+layout(set = 2, binding = 1, std140) uniform BoltParams {
+    float uTime;
+    float uAge;   // seconds since the bullet appeared (spawn flash + ramp-up)
+    float uFade;  // 1 = alive .. 0 = about to expire (dissipates instead of vanishing)
 
-// Set once per Material
-uniform float uSeed;  // desyncs bolts from each other
-uniform vec3  uColor;      // halo
-uniform vec3  uHotColor;   // filament + head, HDR
-uniform float uGlowStrength;
-uniform float uCoreStrength;
+    // Set once per Material
+    float uSeed;  // desyncs bolts from each other
+    vec3  uColor;      // halo
+    vec3  uHotColor;   // filament + head, HDR
+    float uGlowStrength;
+    float uCoreStrength;
+};
 
 const int   STEPS  = 12;
 const float HEAD_X = 0.10;
 
+// precise: neighbouring noise cells hash the same corner from different expressions (i, i - 1 + 1), and if a compiler
+// fused multiply-adds differently in each they would disagree: seams along the cells.
 float hash13(vec3 p)
 {
-    p = fract(p * 0.1031);
-    p += dot(p, p.zyx + 31.32);
-    return fract((p.x + p.y) * p.z);
+    precise vec3 q = fract(p * 0.1031);
+    q += dot(q, q.zyx + 31.32);
+    precise float h = fract((q.x + q.y) * q.z);
+    return h;
 }
 
 float valueNoise3(vec3 p)

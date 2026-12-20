@@ -6,8 +6,8 @@
 #include "netcode/client_netcode.hpp"
 #include "netcode/client_window.hpp"
 #include "netcode/valve_sockets_session.hpp"
-#include "OpenGL/IGameRenderer.hpp"
-#include "OpenGL/IECSGameRenderer.hpp"
+#include "Render/IGameRenderer.hpp"
+#include "Render/IECSGameRenderer.hpp"
 #include <memory>
 #include <string>
 #include <chrono>
@@ -81,10 +81,10 @@ public:
         matchAborted_ = false;
 
         cWindow_ = new ClientWindow(
-            [this](LoadPlan& plan, const GameStateBlob& state, OpenGLWindow* win) {
+            [this](LoadPlan& plan, const GameStateBlob& state, AppWindow* win) {
                 gameRenderer_->BuildLoadPlan(plan, state, win);
             },
-            [this](GameStateBlob& state, OpenGLWindow* win) {
+            [this](GameStateBlob& state, AppWindow* win) {
                 gameRenderer_->Render(state, win);
             },
             [this](const GameStateBlob& previousServerState, const GameStateBlob& currentServerState, const GameStateBlob& previousLocalState, const GameStateBlob& currentLocalState, GameStateBlob& renderState, float serverInterpolation, float localInterpolation) {

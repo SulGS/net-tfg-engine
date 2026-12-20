@@ -2,7 +2,7 @@
 #define UIBUTTON_HPP
 #include "ecs/ecs_common.hpp"
 #include <functional>
-#include "OpenGL/OpenGLIncludes.hpp"
+#include "Render/RenderIncludes.hpp"
 
 enum class ButtonState {
     NORMAL,

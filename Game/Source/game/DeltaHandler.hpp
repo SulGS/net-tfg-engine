@@ -24,6 +24,7 @@ public:
 			gs->dashCooldown[i] = gpd.dashCooldown[i];
 			gs->shieldTicks[i] = gpd.shieldTicks[i];
 			gs->shieldCooldown[i] = gpd.shieldCooldown[i];
+			gs->health[i] = gpd.health[i];
 			gs->velX[i] = gpd.velX[i];
 			gs->velY[i] = gpd.velY[i];
 			gs->angularVel[i] = gpd.angularVel[i];
@@ -49,6 +50,7 @@ public:
 			gpd.dashCooldown[i] = static_cast<uint16_t>(currGS.dashCooldown[i]);
 			gpd.shieldTicks[i] = static_cast<uint16_t>(currGS.shieldTicks[i]);
 			gpd.shieldCooldown[i] = static_cast<uint16_t>(currGS.shieldCooldown[i]);
+			gpd.health[i] = static_cast<uint8_t>(currGS.health[i]);
 			gpd.velX[i] = currGS.velX[i];
 			gpd.velY[i] = currGS.velY[i];
 			gpd.angularVel[i] = currGS.angularVel[i];
@@ -78,6 +80,7 @@ public:
 	// re-running the predicted frames for them only cost CPU: that was most of the reconciliations, since their inputs
 	// arrive a round trip late. The deltas still go into the confirmed snapshot, which stays the server's truth; the
 	// predicted frames after it keep their small error until the next delta compares them (and re-simulates if it grew).
+	// Health doesn't ask for it either: no predicted movement depends on it and it's drawn from the confirmed state.
 	static constexpr float kPosTolerance = 1e-3f;      // world units
 	static constexpr float kRotTolerance = 1e-2f;      // degrees
 	static constexpr float kVelTolerance = 1e-4f;      // world units per tick
@@ -140,6 +143,7 @@ public:
 			if (gs.dashCooldown[i] != gpd.dashCooldown[i]) { describeI("dashCooldown", i, gs.dashCooldown[i], gpd.dashCooldown[i]); return false; }
 			if (gs.shieldTicks[i] != gpd.shieldTicks[i]) { describeI("shieldTicks", i, gs.shieldTicks[i], gpd.shieldTicks[i]); return false; }
 			if (gs.shieldCooldown[i] != gpd.shieldCooldown[i]) { describeI("shieldCooldown", i, gs.shieldCooldown[i], gpd.shieldCooldown[i]); return false; }
+			if (gs.health[i] != gpd.health[i]) { describeI("health", i, gs.health[i], gpd.health[i]); return false; }
 		}
 		if (gs.startCountdownTicks != gpd.startCountdownTicks) { describeI("startCountdownTicks", -1, gs.startCountdownTicks, gpd.startCountdownTicks); return false; }
 		if (gs.startWaitingForPlayers != gpd.startWaitingForPlayers) { describeI("startWaitingForPlayers", -1, gs.startWaitingForPlayers, gpd.startWaitingForPlayers); return false; }
