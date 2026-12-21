@@ -154,76 +154,100 @@ protected:
             << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() << " ms)\n";
     }
 
-    // --- F7 preset sweep (debug keys) -----------------------------------------------------------------------------
-    // The same frozen frame captured once per quality preset, as Render/<timestamp>_<preset>.png. After each preset
-    // change the frame is only captured once the reflection probes are recaptured at the new settings
-    // (RenderSystem::IsEnvironmentSettled), and never before kPresetSweepMinFrames (reinit, first passes); a probe set
-    // that doesn't settle is captured anyway after kPresetSweepMaxFrames, with a warning. Every graphics setting (not
-    // just the preset: also the ones tuned on top of it) and the freeze state are put back afterwards.
-    static constexpr int kPresetSweepMinFrames = 10;
-    static constexpr int kPresetSweepMaxFrames = 600;
+    // --- F7 and F8 sweeps (debug keys) ----------------------------------------------------------------------------
+    // The same frozen frame captured once per quality preset (F7, Render/<timestamp>_<preset>.png) or per anti-aliasing
+    // technique (F8, Render/<timestamp>_aa_<technique>.png). After each change the frame is only captured once the
+    // reflection probes are recaptured at the new settings (RenderSystem::IsEnvironmentSettled), and never before
+    // kSettledSweepMinFrames: the reinit, the first passes, and temporal anti-aliasing, which starts from nothing and
+    // averages some thirty frames. A probe set that doesn't settle is captured anyway after kSettledSweepMaxFrames, with a
+    // warning. Every graphics setting (not just the one swept: also the ones tuned on top of a preset) and the freeze
+    // state are put back afterwards.
+    enum class SettledSweep { Presets, AntiAliasing };
+    static constexpr int kSettledSweepMinFrames = 40;
+    static constexpr int kSettledSweepMaxFrames = 600;
+    static constexpr int kAntiAliasingCount = static_cast<int>(AntiAliasing::MSAA8x) + 1;
+    static constexpr const char* kAntiAliasingNames[kAntiAliasingCount] = { "off", "fxaa", "taa", "msaa2x", "msaa4x", "msaa8x" };
 
-    int presetSweepIndex = -1;    // preset being captured; -1 = not sweeping
-    int presetSweepWait = 0;      // frames rendered since that preset was applied
-    bool presetSweepCaptureNow = false;
-    std::string presetSweepRestore;   // RenderSettings::snapshot() from before the sweep
-    bool presetSweepRestoreFreeze = false;
-    std::string presetSweepBase;
+    SettledSweep settledSweep = SettledSweep::Presets;
+    int settledSweepIndex = -1;    // value being captured; -1 = not sweeping
+    int settledSweepWait = 0;      // frames rendered since it was applied
+    bool settledSweepCaptureNow = false;
+    std::string settledSweepRestore;   // RenderSettings::snapshot() from before the sweep
+    bool settledSweepRestoreFreeze = false;
+    std::string settledSweepBase;      // of the file names
 
-    bool SweepRunning() const { return upscaleSweepFrame >= 0 || presetSweepIndex >= 0; }
+    bool SweepRunning() const { return upscaleSweepFrame >= 0 || settledSweepIndex >= 0; }
 
-    void StartPresetSweep(RenderSystem* renderSys) {
-        presetSweepRestore = RenderSettings::instance().snapshot();
-        presetSweepRestoreFreeze = SceneFreeze::Active();
-        presetSweepBase = RenderSystem::DumpTimestamp();
+    const char* SettledSweepKey() const { return settledSweep == SettledSweep::Presets ? "F7" : "F8"; }
+    int SettledSweepCount() const { return settledSweep == SettledSweep::Presets ? kPresetCount : kAntiAliasingCount; }
+    const char* SettledSweepName() const
+    {
+        return settledSweep == SettledSweep::Presets ? kPresetNames[settledSweepIndex] : kAntiAliasingNames[settledSweepIndex];
+    }
+
+    void ApplySettledSweepValue(RenderSystem* renderSys) {
+        settledSweepWait = 0;
+        if (settledSweep == SettledSweep::Presets) {
+            ApplyPresetLive(settledSweepIndex, renderSys);
+        }
+        else {   // RenderSystem reinits by itself if the sample count changes
+            RenderSettings::instance().setAntiAliasing(static_cast<AntiAliasing>(settledSweepIndex));
+            Debug::Info("DebugKeys") << "Anti-aliasing -> " << SettledSweepName() << "\n";
+        }
+    }
+
+    void StartSettledSweep(SettledSweep what, RenderSystem* renderSys) {
+        settledSweep = what;
+        settledSweepRestore = RenderSettings::instance().snapshot();
+        settledSweepRestoreFreeze = SceneFreeze::Active();
+        settledSweepBase = RenderSystem::DumpTimestamp() + (what == SettledSweep::Presets ? "_" : "_aa_");
         SceneFreeze::Set(true);
-        presetSweepIndex = 0;
-        presetSweepWait = 0;
-        presetSweepCaptureNow = false;
-        Debug::Info("DebugKeys") << "F7: capturing every quality preset\n";
-        ApplyPresetLive(presetSweepIndex, renderSys);
+        settledSweepIndex = 0;
+        settledSweepCaptureNow = false;
+        Debug::Info("DebugKeys") << SettledSweepKey() << ": capturing every "
+            << (what == SettledSweep::Presets ? "quality preset" : "anti-aliasing technique") << "\n";
+        ApplySettledSweepValue(renderSys);
     }
 
-    // Before the frame renders: the capture request, once the current preset has settled.
-    void PreparePresetSweepFrame(RenderSystem* renderSys) {
-        if (presetSweepIndex < 0 || !presetSweepCaptureNow) return;
-        renderSys->RequestFinalFrameDump(presetSweepBase + "_" + kPresetNames[presetSweepIndex]);
+    // Before the frame renders: the capture request, once the current value has settled.
+    void PrepareSettledSweepFrame(RenderSystem* renderSys) {
+        if (settledSweepIndex < 0 || !settledSweepCaptureNow) return;
+        renderSys->RequestFinalFrameDump(settledSweepBase + SettledSweepName());
     }
 
-    // After the frame rendered: next preset once this one was captured, or whether the next frame can be the capture.
-    void FinishPresetSweepFrame(RenderSystem* renderSys) {
-        if (presetSweepIndex < 0) return;
-        if (presetSweepCaptureNow) {
-            presetSweepCaptureNow = false;
-            if (++presetSweepIndex >= kPresetCount) { EndPresetSweep(renderSys); return; }
-            presetSweepWait = 0;
-            ApplyPresetLive(presetSweepIndex, renderSys);
+    // After the frame rendered: next value once this one was captured, or whether the next frame can be the capture.
+    void FinishSettledSweepFrame(RenderSystem* renderSys) {
+        if (settledSweepIndex < 0) return;
+        if (settledSweepCaptureNow) {
+            settledSweepCaptureNow = false;
+            if (++settledSweepIndex >= SettledSweepCount()) { EndSettledSweep(renderSys); return; }
+            ApplySettledSweepValue(renderSys);
             return;
         }
-        ++presetSweepWait;
-        if (presetSweepWait < kPresetSweepMinFrames) return;
+        ++settledSweepWait;
+        if (settledSweepWait < kSettledSweepMinFrames) return;
         if (renderSys->IsEnvironmentSettled()) {
-            presetSweepCaptureNow = true;
+            settledSweepCaptureNow = true;
         }
-        else if (presetSweepWait >= kPresetSweepMaxFrames) {
-            Debug::Warning("DebugKeys") << "F7: " << kPresetNames[presetSweepIndex] << ": reflection probes still not "
-                "settled after " << presetSweepWait << " frames, capturing anyway\n";
-            presetSweepCaptureNow = true;
+        else if (settledSweepWait >= kSettledSweepMaxFrames) {
+            Debug::Warning("DebugKeys") << SettledSweepKey() << ": " << SettledSweepName() << ": reflection probes still not "
+                "settled after " << settledSweepWait << " frames, capturing anyway\n";
+            settledSweepCaptureNow = true;
         }
     }
 
-    void EndPresetSweep(RenderSystem* renderSys) {
-        if (presetSweepIndex < 0) return;
-        presetSweepIndex = -1;
-        presetSweepCaptureNow = false;
-        if (!RenderSettings::instance().restoreSnapshot(presetSweepRestore))
-            Debug::Error("DebugKeys") << "F7: couldn't restore the graphics settings from before the sweep\n";
-        SceneFreeze::Set(presetSweepRestoreFreeze);
-        if (renderSys) {
+    void EndSettledSweep(RenderSystem* renderSys) {
+        if (settledSweepIndex < 0) return;
+        settledSweepIndex = -1;
+        settledSweepCaptureNow = false;
+        if (!RenderSettings::instance().restoreSnapshot(settledSweepRestore))
+            Debug::Error("DebugKeys") << SettledSweepKey() << ": couldn't restore the graphics settings from before the sweep\n";
+        SceneFreeze::Set(settledSweepRestoreFreeze);
+        if (renderSys && settledSweep == SettledSweep::Presets) {
             AssetManager::instance().reloadLoaded<MeshBuffer>();
             renderSys->needsReinit = true;
         }
-        Debug::Info("DebugKeys") << "F7: done, Render/" << presetSweepBase << "_<preset>.png\n";
+        Debug::Info("DebugKeys") << SettledSweepKey() << ": done, Render/" << settledSweepBase << "*.png\n";
     }
 
     // Player names aren't in the game state blob GameState_To_ECSWorld reads: copied from the logic, only when they change.
@@ -299,7 +323,7 @@ private:
         playerNamesVersion = -1;
         stateApplied = false;
         EndUpscaleSweep();   // scene rebuilt mid-sweep: settings back as they were
-        EndPresetSweep(nullptr);   // (the new scene loads its textures with the restored settings)
+        EndSettledSweep(nullptr);   // (the new scene loads its textures with the restored settings)
 
         world.GetEntityManager().RegisterComponentType<Transform>();
         world.GetEntityManager().RegisterComponentType<Playable>();
@@ -320,6 +344,9 @@ private:
         world.GetEntityManager().RegisterComponentType<PointLightComponent>();
         world.GetEntityManager().RegisterComponentType<PointLightGroupComponent>();
         world.GetEntityManager().RegisterComponentType<EnvironmentSkyComponent>();
+        world.GetEntityManager().RegisterComponentType<PostProcessComponent>();
+        world.GetEntityManager().RegisterComponentType<DecalComponent>();
+        world.GetEntityManager().RegisterComponentType<VolumetricFogComponent>();
         world.GetEntityManager().RegisterComponentType<ReflectionProbeComponent>();
 
         world.GetEntityManager().RegisterComponentType<AudioSourceComponent>();
@@ -420,14 +447,17 @@ public:
         if (DebugKeys::Tapped(GLFW_KEY_F11))
             renderSys->RequestFinalFrameDump();
 
-        // F6: one capture per upscaler (StartUpscaleSweep). F7: one capture per quality preset (StartPresetSweep).
+        // F6: one capture per upscaler (StartUpscaleSweep). F7 and F8: one per quality preset and per
+        // anti-aliasing technique (StartSettledSweep).
         // One sweep at a time, and F1..F5 wait for it to end.
         if (!SweepRunning() && DebugKeys::Tapped(GLFW_KEY_F6))
             StartUpscaleSweep(window);
         if (!SweepRunning() && DebugKeys::Tapped(GLFW_KEY_F7))
-            StartPresetSweep(renderSys);
+            StartSettledSweep(SettledSweep::Presets, renderSys);
+        if (!SweepRunning() && DebugKeys::Tapped(GLFW_KEY_F8))
+            StartSettledSweep(SettledSweep::AntiAliasing, renderSys);
         PrepareUpscaleSweepFrame(renderSys);
-        PreparePresetSweepFrame(renderSys);
+        PrepareSettledSweepFrame(renderSys);
 
         // F1..F5: quality preset Very low..Ultra, live (ApplyPresetLive).
         if (debugKeys && !SweepRunning()) {
@@ -469,7 +499,7 @@ public:
         // Minimized: keep game/audio systems advancing, skip only GPU drawing.
         world.Update(false, NextRenderDeltaTime(), window->isMinimized());
         FinishUpscaleSweepFrame(renderSys);
-        FinishPresetSweepFrame(renderSys);
+        FinishSettledSweepFrame(renderSys);
 
 		for (auto& system : world.GetSystems()) {
 			if (system.get()->requestRenderReinit) {

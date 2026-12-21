@@ -6,6 +6,8 @@
 #include "Render/ShaderLoader.hpp"
 #include "EnvLighting.hpp"
 #include "LightGrid.hpp"
+#include "Passes/FogLookup.hpp"
+#include "Passes/DecalPass.hpp"
 #include "FrameUniforms.hpp"
 #include "DrawUniforms.hpp"
 #include "InstancedVariant.hpp"
@@ -94,10 +96,14 @@ layout(set = 0, binding = 9) uniform sampler2DArrayShadow uDirShadowMap; // dire
 layout(set = 0, binding = 8) uniform sampler2DArray uDirShadowDepth;      // same cascades, raw depth (PCSS blocker search)
 layout(set = 0, binding = 10) uniform sampler2D      uSSAOTex;           // screen-space AO, reduced res (all 1.0 when SSAO is off)
 
+layout(set = 0, binding = 14) uniform sampler2D      uContactShadowTex;  // directional light, 1 = lit (ContactShadows.hpp)
+
 // -------------------------------------------------------
 // Per-frame uniforms
 // -------------------------------------------------------
 #include "engine/frame.glsl"   // uCameraPos, uShadowCount, uLightCount, uShadowRes, uShadowSamples, uDirShadowRes, uSSAOScale...
+#include "engine/fog.glsl"
+#include "engine/decals.glsl"
 
 // -------------------------------------------------------
 // Point lights
@@ -234,7 +240,7 @@ R"GLSL(
 // fine dither instead of the crawling grain of a world-position hash.
 float InterleavedGradientNoise(vec2 p)
 {
-    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+    return fract(52.9829189 * fract(dot(p + uFrameNoise.x, vec2(0.06711056, 0.00583715))));
 }
 
 // Vogel (golden-angle spiral) disk: even coverage of the unit disk for any sample count, rotated by phi.
@@ -524,6 +530,9 @@ vec3 CalcDirLight(vec3 N, vec3 V,
     vec3 Li = uDirLightColorEnabled.rgb * uDirLightDirIntensity.w;
 
     float shadow = DirShadow();
+    // Not on a BLEND surface: the mask is about the opaque one behind it.
+    if (uFrameNoise.y > 0.5 && uAlphaMode != 2)
+        shadow = min(shadow, texelFetch(uContactShadowTex, ivec2(gl_FragCoord.xy), 0).r);
 
     vec3 brdf = CookTorranceBRDF(N, V, L, albedo, F0, alpha, metallic, energyComp);
     return brdf * Li * shadow;
@@ -556,9 +565,18 @@ void main()
         ao *= texture(uSSAOTex, ((gl_FragCoord.xy - 0.5) / float(max(uSSAOScale, 1)) + 0.5)
                                 / vec2(textureSize(uSSAOTex, 0))).r;
 
+    vec3 N = SampleNormal();
+    // Decals become part of the surface. Not of a BLEND one: they are on what is behind it.
+    vec3 decalLight = vec3(0.0);
+    if (uFrameNoise.z > 0.5 && uAlphaMode != 2)
+    {
+        ApplyDecals(albedo, N, mr.x, mr.y, decalLight);
+        perceptualRoughness = clamp(mr.x, 0.089, 1.0);
+        metallic            = clamp(mr.y, 0.0,   1.0);
+    }
+
     float alpha = perceptualRoughness * perceptualRoughness;
 
-    vec3 N  = SampleNormal();
     vec3 V  = normalize(uCameraPos - vWorldPos);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
@@ -579,8 +597,11 @@ void main()
     vec3 env = EnvLighting(vWorldPos, N, normalize(vN), V, albedo, F0, clamp(mr.x, 0.0, 1.0), metallic, ao);
     color += env;
 
-    color += texture(uEmissiveTex, vUV).rgb * uEmissiveFactor.rgb;
+    color += texture(uEmissiveTex, vUV).rgb * uEmissiveFactor.rgb + decalLight;
     if (uEnvDebugView == 1) color = env;
+
+    // Opaque surfaces get the fog from a pass over the whole image; this one is drawn after it.
+    if (uAlphaMode == 2) color = ApplyFog(color, vWorldPos);
 
     // Last line of defence against inf in the RGBA16F target (max 65504): a light right next to a smooth metal can
     // still get there. Normal values are far below this, so it changes nothing else. Alpha: the coverage a BLEND
@@ -602,6 +623,8 @@ void main()
         // Before any program is compiled: this one and the game's lit materials #include it.
         ShaderLoader::registerBuiltIn(DrawUniforms::IncludeKey, DrawUniforms::Source);
         ShaderLoader::registerBuiltIn(FrameUniforms::IncludeKey, FrameUniforms::Source);
+        ShaderLoader::registerBuiltIn(FogLookup::IncludeKey, FogLookup::Source);
+        ShaderLoader::registerBuiltIn(DecalPass::IncludeKey, DecalPass::IncludeSource);
         ShaderLoader::registerBuiltIn(InstancedVariant::IncludeKey, InstancedVariant::Source);
         ShaderLoader::registerBuiltIn(EnvLighting::IncludeKey, EnvLighting::Source);
         ShaderLoader::registerBuiltIn(LightGrid::IncludeKey, LightGrid::Source);

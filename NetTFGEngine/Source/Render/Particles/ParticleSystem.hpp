@@ -24,7 +24,15 @@ public:
         float deltaTime) override;
 
     // Upload staging data and draw the billboards over the HDR scene (RGBA16F + D32F), in a pass of its own; call from RenderSystem after ShadingPass. Order: distortion, alpha-blended, additive. Distortion batches refract a copy of the scene taken at the start of this call, so it must be finished.
-    void Draw(const glm::mat4& view, const glm::mat4& projection, rhi::Texture color, rhi::Texture depth);
+    // fog, fogDistance: VolumetricFog::Volume() and MaxDistance(), already over `color`; null for none.
+    void Draw(const glm::mat4& view, const glm::mat4& projection, rhi::Texture color, rhi::Texture depth,
+        rhi::Texture fog = {}, float fogDistance = 0.0f);
+    // Draw() has something to draw this frame.
+    bool HasVisible() const
+    {
+        for (const auto& b : m_batches) if (!b.data.empty()) return true;
+        return false;
+    }
 
     ~ParticleSystem();
 

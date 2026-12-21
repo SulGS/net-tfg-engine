@@ -28,32 +28,15 @@ namespace PassUniforms
 
         void SetNormalMatrix(const glm::mat3& m) { for (int c = 0; c < 3; ++c) viewNormalMatrix[c] = glm::vec4(m[c], 0.0f); }
     };
-    struct Tonemap {
-        float   bloomStrength, exposure, gamma, A;
-        float   B, C, D, E;
-        float   F, W; int32_t bloomEnabled, filmicEnabled;
-    };
-    struct BloomThreshold { float threshold; float pad[3] = {}; };
-    struct BloomKawase { glm::vec2 texelSize; int32_t iteration; float pad = 0.0f; };
     struct Fxaa { glm::vec2 texelSize; float subpix, edgeThreshold; float edgeThresholdMin; float pad[3] = {}; };
     struct LinearDepth { glm::mat4 invProjection; int32_t scale; float pad[3] = {}; };
-    struct Ssao {
-        glm::mat4 projection, invProjection;
-        glm::vec4 kernel[64];
-        int32_t   scale, kernelSize; float radius, bias;
-        float     intensity; float pad[3] = {};
-    };
-    struct SsaoBlur { float radius; float pad[3] = {}; };
     struct Ssr {
         glm::mat4 projection, invProjection;
         int32_t   scale, steps; float maxDistance, thickness;
-        float     maxRoughness, intensity, maxLod; float pad = 0.0f;
+        float     maxRoughness, intensity, maxLod, noise;
     };
     struct SsrCopy { float maxLuminance; float pad[3] = {}; };
-    struct SsrComposite { glm::mat4 invProjection; int32_t scale; float pad[3] = {}; };
-    struct BlurVelocity { glm::mat4 invViewProjection, prevViewProjection; float exposureScale, maxRadius; float pad[2] = {}; };
-    struct BlurTileMax { int32_t tile; float pad[3] = {}; };
-    struct BlurGather { int32_t depthScale, tile, samples; float pad = 0.0f; };
+    struct SsrComposite { glm::mat4 invProjection; int32_t scale; float fogDistance; float pad[2] = {}; };
     struct FsrEasu { uint32_t con0[4], con1[4], con2[4], con3[4]; };
     struct FsrRcas { uint32_t con[4]; };
     struct Copy { int32_t nearest; float pad[3] = {}; };
@@ -69,7 +52,7 @@ namespace PassUniforms
     struct EnvBrdf { int32_t size, sampleCount; float pad[2] = {}; };
     struct EnvEquirect { int32_t face, size; float lod; float pad = 0.0f; };
 
-    static_assert(sizeof(PointShadow) == 400 && sizeof(DirShadow) == 128 && sizeof(GBuffer) == 320 && sizeof(Tonemap) == 48);
-    static_assert(sizeof(Fxaa) == 32 && sizeof(LinearDepth) == 80 && sizeof(Ssao) == 1184 && sizeof(Ssr) == 160);
-    static_assert(sizeof(BlurVelocity) == 144 && sizeof(EnvSky) == 80 && sizeof(EnvPrefilter) == 32);
+    static_assert(sizeof(PointShadow) == 400 && sizeof(DirShadow) == 128 && sizeof(GBuffer) == 320);
+    static_assert(sizeof(Fxaa) == 32 && sizeof(LinearDepth) == 80 && sizeof(Ssr) == 160);
+    static_assert(sizeof(EnvSky) == 80 && sizeof(EnvPrefilter) == 32);
 }

@@ -27,11 +27,12 @@ layout(location = 1) out vec2 vUV;
 layout(location = 2) out vec3 vT;
 layout(location = 3) out vec3 vB;
 layout(location = 4) out vec3 vN;
+layout(location = 5) out vec3 vPrevWorldPos;   // last frame, for the GBuffer's velocity (GBufferVariant.hpp)
 
 // Sum of 4 Gerstner waves in the plane basis (u, v, h) (h = along the normal). Returns the offset and, via dPdu/dPdv,
 // the partial derivatives for an analytic normal (cheaper and more stable than finite differences).
 // main() maps (u, v, h) onto the mesh's (x, z, y).
-vec3 GerstnerDisplace(vec2 planeUV, out vec3 dPdu, out vec3 dPdv)
+vec3 GerstnerDisplace(vec2 planeUV, float time, out vec3 dPdu, out vec3 dPdv)
 {
     const vec2  dirs[4]   = vec2[](vec2(1.0, 0.0), vec2(0.6, 0.8), vec2(-0.7, 0.5), vec2(-0.3, -0.9));
     const float freqs[4]  = float[](1.0, 1.7, 2.3, 3.1);
@@ -49,7 +50,7 @@ vec3 GerstnerDisplace(vec2 planeUV, out vec3 dPdu, out vec3 dPdv)
         vec2  d     = normalize(dirs[i]);
         float k     = freqs[i] * invScale;
         float w     = d.x * planeUV.x + d.y * planeUV.y;
-        float phase = k * w + speeds[i] * fluid.uWaveSpeed * fluid.uTime;
+        float phase = k * w + speeds[i] * fluid.uWaveSpeed * time;
         float a     = amps[i] * fluid.uWaveAmplitude;
 
         float s = sin(phase);
@@ -80,8 +81,12 @@ void main()
     // Waves are computed over the plane's axes (x, z) and rise along y. The (u, v, h)
     // results are mapped onto the mesh with .xzy: u -> x, v -> z, h -> y.
     vec3 dPdu, dPdv;
-    vec3 wave      = GerstnerDisplace(aPos.xz, dPdu, dPdv);
+    vec3 wave      = GerstnerDisplace(aPos.xz, fluid.uTime, dPdu, dPdv);
     vec3 displaced = aPos + wave.xzy;
+
+    vec3 prevDu, prevDv;
+    vec3 prevWave = GerstnerDisplace(aPos.xz, fluid.uTime - uDrawTime.x, prevDu, prevDv);
+    vPrevWorldPos = (uPrevModel * vec4(aPos + prevWave.xzy, 1.0)).xyz;
 
     vec4 worldPos = uModel * vec4(displaced, 1.0);
     vWorldPos     = worldPos.xyz;

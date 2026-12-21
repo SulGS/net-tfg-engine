@@ -120,6 +120,7 @@ namespace rhi
         int         mips = 1;       // levels allocated; uploads/renders/GenerateMips fill them
         int         samples = 1;    // Tex2DMS only
         bool        storage = false;           // bound as a storage image
+        bool        asyncCompute = false;      // an async compute pass reads or writes it (ComputePassDesc::async)
         // The format is block-compressed but uploads come as uncompressed RGBA8: OpenGL compresses them in the driver;
         // a backend that can't keeps the texture uncompressed (RGBA8 / SRGB8_A8) instead.
         bool        compressOnUpload = false;
@@ -306,6 +307,11 @@ namespace rhi
         std::vector<Texture> reads;
         std::vector<Texture> writes;         // storage images, readable by any later pass that declares them
         std::vector<Buffer>  bufferWrites;   // storage buffers, readable by everything after the pass
+        // May run on the GPU's compute queue, at the same time as the passes that come after it, until one of them
+        // declares (or is) a use of what it writes: there the device makes the graphics queue wait. Only with
+        // DeviceInfo::asyncCompute; otherwise it runs in order like any other. Its textures must have been created with
+        // TextureDesc::asyncCompute, and the only buffers it may use are AllocTransient's.
+        bool                 async = false;
     };
 
     // ---- Device information ----------------------------------------------------------------------------------------
@@ -316,6 +322,8 @@ namespace rhi
         int         maxSamples = 1;
         float       maxAnisotropy = 1.0f;
         bool        compute = false;             // compute shaders + image load/store + SSBO writes
+        bool        storageFormats = false;      // storage images in R8, RG8, R16F, RG16F and RG32F too (not only RGBA8, RGBA16F and 32-bit ones)
+        bool        asyncCompute = false;        // there is a compute queue besides the graphics one
         bool        layerFromVertexShader = false; // gl_Layer written by the vertex shader...
         std::string layerExtension;              // ...enabled by this GLSL extension (empty when unsupported)
         bool        timestampQueries = false;

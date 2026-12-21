@@ -359,7 +359,7 @@ void RenderSystem::DumpStage(const char* name, StageImage kind, rhi::Texture tex
     switch (kind) {
     case StageImage::HDR:     DumpTexture2D_RGBA16F(tex, w, h, rs.getExposure(), rs.getGamma(), path); break;
     case StageImage::HDRBloom:
-        DumpTexture2D_HDRWithBloom(tex, w, h, m_bloomPingTex, std::max(1, m_screenW / 2), std::max(1, m_screenH / 2),
+        DumpTexture2D_HDRWithBloom(tex, w, h, m_bloom.Result(), std::max(1, m_postSize.x / 2), std::max(1, m_postSize.y / 2),
             rs.getBloomStrength(), rs.getExposure(), rs.getGamma(), path);
         break;
     case StageImage::LDR:     DumpTexture2D_RGBA8(tex, w, h, path); break;
@@ -445,30 +445,23 @@ void RenderSystem::DumpBuffers(std::string dumpDir) const
     }
 
     // 3d. SSAO (blurred, what the shading pass sampled; at the SSAO resolution scale)
-    if (m_ssaoBlurTex) {
-        DumpTexture2D_GreyscaleR(m_ssaoBlurTex, m_ssaoW, m_ssaoH, path("ssao.png"));
+    if (m_ao.Result()) {
+        DumpTexture2D_GreyscaleR(m_ao.Result(), m_ssaoW, m_ssaoH, path("ssao.png"));
         Debug::Info("RenderSystem::DumpBuffers") << "Saved ssao.png\n";
     }
 
-    // 4. Bloom threshold
-    if (m_bloomThreshTex) {
-        DumpTexture2D_RGBA16F(m_bloomThreshTex, m_screenW, m_screenH,
-            exposure, gamma, path("bloom_thresh.png"));
-        Debug::Info("RenderSystem::DumpBuffers") << "Saved bloom_thresh.png\n";
-    }
-
     // 5. Bloom result
-    if (m_bloomPingTex) {
-        const int bW = std::max(1, m_screenW / 2);
-        const int bH = std::max(1, m_screenH / 2);
-        DumpTexture2D_RGBA16F(m_bloomPingTex, bW, bH,
+    if (m_bloom.Result()) {
+        const int bW = std::max(1, m_postSize.x / 2);
+        const int bH = std::max(1, m_postSize.y / 2);
+        DumpTexture2D_RGBA16F(m_bloom.Result(), bW, bH,
             1.0f, 1.0f, path("bloom_result.png"));
         Debug::Info("RenderSystem::DumpBuffers") << "Saved bloom_result.png\n";
     }
 
     // 6. LDR colour (post-tonemap, pre-FXAA)
     if (m_ldrTex) {
-        DumpTexture2D_RGBA8(m_ldrTex, m_screenW, m_screenH, path("ldr_color.png"));
+        DumpTexture2D_RGBA8(m_ldrTex, m_postSize.x, m_postSize.y, path("ldr_color.png"));
         Debug::Info("RenderSystem::DumpBuffers") << "Saved ldr_color.png\n";
     }
 

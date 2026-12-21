@@ -20,8 +20,13 @@
 // and the same uniform values; GBufferPass then uses it for that mesh. Keep the lighting out of the GBUFFER_PASS branch:
 // the shadow maps and SSAO it would reference aren't written yet when the GBuffer pass runs.
 //
-// Motion blur: WriteGBuffer() reports no object motion, so such meshes blur with the camera but not with their own
-// movement (fine for the static fluid floors that use it today).
+// VELOCITY. WriteGBuffer() reports no motion of the object's own. A material whose mesh moves, or whose vertex shader
+// animates it, adds it after that call, so temporal effects and motion blur follow the surface:
+//
+//     vertex shader:    vPrevWorldPos = where this vertex was last frame, in the world. uPrevModel is last frame's
+//                       matrix, and uDrawTime.x the seconds since then, to evaluate an animation at `time - uDrawTime.x`
+//     fragment shader:  #ifdef GBUFFER_PASS
+//                       WriteObjectVelocity(vWorldPos, vPrevWorldPos);
 
 #include <string>
 #include "DrawUniforms.hpp"
@@ -35,7 +40,7 @@ namespace GBufferVariant
 layout(location = 0) out vec4 gbNormalRoughness; // RGBA16F: xyz = view-space normal, w = perceptual roughness
 layout(location = 1) out vec4 gbMaterial;        // RGBA8:   r = metalness, g = 1 if the shader has its own env reflection
 layout(location = 2) out vec4 gbAlbedo;          // RGBA8:   rgb = base colour
-layout(location = 3) out vec2 gbObjectVelocity;  // RG16F:   object motion for motion blur; 0 = static (camera motion is added by the engine)
+layout(location = 3) out vec2 gbObjectVelocity;  // RG16F:   the object's own screen motion; 0 = static (the camera's is added by VelocityPass)
 
 // hasEnvReflection: the material already adds a fallback reflection (sky colour, probe...). SSR then REPLACES that
 // share of the colour where its ray hits instead of adding on top of it.
@@ -46,6 +51,15 @@ void WriteGBuffer(vec3 worldNormal, float perceptualRoughness, float metallic, v
     gbMaterial        = vec4(clamp(metallic, 0.0, 1.0), hasEnvReflection ? 1.0 : 0.0, 0.0, 1.0);
     gbAlbedo          = vec4(clamp(albedo, 0.0, 1.0), 1.0);
     gbObjectVelocity  = vec2(0.0);
+}
+
+// Where this point of the surface is and was last frame, both in the world.
+void WriteObjectVelocity(vec3 worldPos, vec3 prevWorldPos)
+{
+    mat4 viewProjection = uProjection * uView;
+    vec4 now  = viewProjection * vec4(worldPos, 1.0);
+    vec4 prev = viewProjection * vec4(prevWorldPos, 1.0);
+    gbObjectVelocity = (now.xy / now.w - prev.xy / prev.w) * 0.5;
 }
 )GLSL";
 }

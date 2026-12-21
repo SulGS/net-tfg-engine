@@ -43,15 +43,17 @@ struct OpaqueDraw {
 };
 
 void GatherOpaqueNearestFirst(EntityManager::Query<MeshComponent, Transform>& meshQuery, const glm::vec3& cameraPos,
-    const ViewFrustum& frustum, std::vector<OpaqueDraw>& out)
+    const ViewFrustum& frustum, const OcclusionCuller* occlusion, int& occluded, std::vector<OpaqueDraw>& out)
 {
     out.clear();
+    occluded = 0;
     for (auto [entity, meshC, transform] : meshQuery) {
         if (!meshC->enabled || !meshC->mesh || meshC->additive) continue;
         glm::vec3 c;
         float r;
         const bool bounded = meshC->mesh->worldBoundingSphere(transform->getModelMatrix(), c, r);
         if (bounded && !frustum.SphereVisible(c, r)) continue;
+        if (bounded && occlusion && occlusion->Hidden(c, r)) { ++occluded; continue; }
         const float key = bounded
             ? glm::length(c - cameraPos) + r
             : std::numeric_limits<float>::max();
@@ -68,12 +70,7 @@ rhi::BufferSlice RenderSystem::UploadInstances(const std::vector<InstancedVarian
 
 void RenderSystem::DrawFullscreen(rhi::Pipeline pipe, const std::vector<rhi::BindEntry>& inputs, const void* constants, size_t size)
 {
-    rhi::Device& d = rhi::D();
-    d.SetPipeline(pipe);
-    if (!inputs.empty()) d.SetResources(rhi::kSetResources, inputs);
-    d.SetConstants(rhi::ConstantSlot::Draw, constants, size);
-    d.SetVertexBuffer(0, m_quadVBO);
-    d.Draw(0, 3);
+    PassUtils::DrawFullscreen(m_quadVBO, pipe, inputs, constants, size);
 }
 
 rhi::RenderPassDesc RenderSystem::ScenePass(const char* name) const
@@ -101,6 +98,7 @@ DrawUniforms::Block DrawBlock(const glm::mat4& model, const glm::mat4& view, con
     b.model = model;
     b.view = view;
     b.projection = projection;
+    b.prevModel = model;
     if (instanceParams) { b.instanceParams0 = instanceParams[0]; b.instanceParams1 = instanceParams[1]; }
     return b;
 }
@@ -211,7 +209,7 @@ void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& m
     still.clear();
 
     static std::vector<OpaqueDraw> draws; // render thread only; kept to reuse its capacity
-    GatherOpaqueNearestFirst(meshQuery, cameraPos, ViewFrustum(viewProjection), draws);
+    GatherOpaqueNearestFirst(meshQuery, cameraPos, ViewFrustum(viewProjection), m_occlusionOn ? &m_occlusion : nullptr, m_occludedCount, draws);
     for (const OpaqueDraw& d : draws) {
         const Entity entity = d.entity;
         MeshComponent* meshC = d.meshC;
@@ -231,7 +229,10 @@ void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& m
         // displacement / procedural normals / roughness reach SSAO and SSR.
         Material* mat = meshC->mesh->getMaterial();
         if (mat && mat->hasGBufferProgram()) {
-            if (mat->bindGBuffer(m_passGBuffer, DrawBlock(model, view, projection))) meshC->mesh->draw();
+            DrawUniforms::Block block = DrawBlock(model, view, projection, meshC->instanceParams);
+            block.prevModel = prevModel;
+            block.time.x = SceneFreeze::AnimDt(m_ctx.deltaTime);
+            if (mat->bindGBuffer(m_passGBuffer, block)) meshC->mesh->draw();
             continue;
         }
 
@@ -286,54 +287,15 @@ void RenderSystem::LinearDepthPass(const glm::mat4& projection, rhi::Texture tar
     FullscreenPass("LinearDepth", target, m_linearDepthPipe, { rhi::BindEntry::Tex(0, m_gbufferDepthTex) }, c);
 }
 
-// What the materials multiply their ambient by with SSAO off: 1.0 everywhere. Without screen-space targets (all their
-// effects off) the frame group has the 1x1 white texture instead.
-void RenderSystem::ClearSSAO()
-{
-    if (!m_ssaoBlurTex) return;
-    rhi::RenderPassDesc pass;
-    pass.name = "ClearSSAO";
-    pass.colors = { { m_ssaoBlurTex, rhi::LoadOp::Clear, glm::vec4(1.0f) } };
-    rhi::D().BeginRenderPass(pass);
-    rhi::D().EndRenderPass();
-}
-
-// Reduced-res raw AO into m_ssaoTex, then the depth-aware blur into m_ssaoBlurTex (what ShadingPass samples, bilinear).
-void RenderSystem::SSAOPass(const glm::mat4& projection)
+void RenderSystem::AmbientOcclusionPass()
 {
     const auto& rs = RenderSettings::instance();
-
-    if (!rs.getSSAOEnabled()) {
-        ClearSSAO();
-        return;
-    }
-
-    using E = rhi::BindEntry;
-    PassUniforms::Ssao c{};
-    c.projection = projection;
-    c.invProjection = glm::inverse(projection);
-    c.scale = m_ssaoScale;
-    c.kernelSize = std::min({ rs.getSSAOSamples(), (int)m_ssaoKernel.size(), 64 });
-    // Offsets in view units, already scaled: the same for every pixel, so the shader doesn't redo it per sample.
-    for (int i = 0; i < c.kernelSize; ++i) {
-        // Denser near the pixel: close geometry is what produces contact shadows.
-        const float s = float(i) / float(c.kernelSize);
-        c.kernel[i] = glm::vec4(m_ssaoKernel[i] * (glm::mix(0.1f, 1.0f, s * s) * rs.getSSAORadius()), 0.0f);
-    }
-    // Nearest to the pixel first (on the tangent plane): the order doesn't change the sum, but consecutive samples then
-    // land close together, which the texture cache likes when the radius covers many pixels (~10% of the pass up close).
-    std::sort(c.kernel, c.kernel + c.kernelSize, [](const glm::vec4& a, const glm::vec4& b) {
-        return a.x * a.x + a.y * a.y < b.x * b.x + b.y * b.y;
-    });
-    c.radius = rs.getSSAORadius();
-    c.bias = rs.getSSAOBias();
-    c.intensity = rs.getSSAOIntensity();
-    FullscreenPass("SSAO", m_ssaoTex, m_ssaoPipe,
-        { E::Tex(0, m_gbufferDepthTex), E::Tex(1, m_gbufferNormalTex), E::Tex(2, m_linearDepthTex) }, c);
-
-    PassUniforms::SsaoBlur b{};
-    b.radius = rs.getSSAORadius();
-    FullscreenPass("SSAOBlur", m_ssaoBlurTex, m_ssaoBlurPipe, { E::Tex(0, m_ssaoTex), E::Tex(1, m_linearDepthTex) }, b);
+    if (!rs.getSSAOEnabled()) return;   // no result: the frame group has white in its place
+    AmbientOcclusion::Settings s;
+    s.samples = rs.getSSAOSamples();
+    s.radius = rs.getSSAORadius();
+    s.intensity = rs.getSSAOIntensity();
+    m_ao.Execute(m_ctx, m_linearDepthTex, m_ssaoScale, s);
 }
 
 // This frame's point lights and directional light (if any), for the frame group.
@@ -399,6 +361,7 @@ void RenderSystem::CollectLightsPass(EntityManager& em, const glm::vec3& cameraP
 
     auto dirQuery = em.CreateQuery<DirectionalLightComponent>();
     bool foundDir = false;
+    m_contactShadowLength = 0.0f;
     m_dirLightCastsShadows = false;
     for (auto [entity, dirLight] : dirQuery) {
         if (foundDir) break;
@@ -410,6 +373,7 @@ void RenderSystem::CollectLightsPass(EntityManager& em, const glm::vec3& cameraP
         // Cascade count (params.x) stays 0 = unshadowed until DirShadowPass fills the cascades.
         m_cpuDirLight.params.y = std::tan(std::max(dirLight->angularRadius, 0.0f));
         m_dirLightCastsShadows = dirLight->castShadows;
+        m_contactShadowLength = dirLight->castShadows ? dirLight->contactShadowLength : 0.0f;
     }
     // If no dir light found, colorEnabled.a stays 0 → shader skips the term.
 
@@ -808,7 +772,12 @@ void RenderSystem::LightCullPass(const glm::mat4& view, const glm::mat4& project
 std::vector<rhi::Texture> RenderSystem::LightingReads(bool probeCapture) const
 {
     std::vector<rhi::Texture> r = { m_shadowCubeArray, m_dirShadowTex, m_envPrefiltered, m_envBrdfLUT };
-    if (!probeCapture) r.push_back(m_ssaoBlurTex);
+    if (!probeCapture) {
+        r.push_back(m_ao.Result());
+        r.push_back(m_contactShadows.Result());
+        if (m_decals.Result()) r.push_back(m_decals.Result());
+        if (m_fog.Volume()) r.push_back(m_fog.Volume());
+    }
     return r;
 }
 
@@ -829,10 +798,13 @@ void RenderSystem::BindLightingInputs(bool probeCapture, const glm::vec3& camera
         E::Tex(kTexDirShadowCmp, m_dirShadowTex, m_dirShadowCmpSampler),
         // Screen-space AO (all 1.0 when SSAO is off; the 1x1 white texture when its targets aren't allocated). A probe
         // capture is another viewpoint: this frame's AO doesn't apply to it.
-        E::Tex(kTexSSAO, (!probeCapture && m_ssaoBlurTex) ? m_ssaoBlurTex : m_whiteTex),
+        E::Tex(kTexSSAO, (!probeCapture && !m_hideAO && m_ao.Result()) ? m_ao.Result() : m_whiteTex),
+        E::Tex(kTexContactShadow, (!probeCapture && m_contactShadows.Result()) ? m_contactShadows.Result() : m_whiteTex),
         // Null while there's no map: uEnvEnabled is 0 then and the shaders never sample them.
         E::Tex(kTexEnvPrefiltered, m_envPrefiltered),
         E::Tex(kTexEnvBrdfLut, m_envBrdfLUT),
+        E::Tex(kTexDecals, probeCapture ? rhi::Texture{} : m_decals.Result()),
+        E::Tex(kTexFog, probeCapture ? rhi::Texture{} : m_fog.Volume()),
         E::Ssbo(kSsboEnvProbes, m_envProbeSlice),
         // Forward+ tile lists: the shaders only read them with uLightGridEnabled set.
         E::Ssbo(kSsboLightGrid, m_lightGridSSBO),
@@ -863,6 +835,15 @@ rhi::BufferSlice RenderSystem::FrameUniformsFor(const glm::vec3& cameraPos, bool
     b.envIntensity = rs.getEnvIntensity();
     b.envDebugView = (!probeCapture && rs.getEnvDebugView()) ? 1 : 0;
     b.envSkyStandIn = kEnvSkyStandInReflection;
+    if (!probeCapture && m_contactShadows.Result()) b.noise.y = 1.0f;
+    if (!probeCapture && m_decals.Result()) b.noise.z = 1.0f;
+    if (!probeCapture && m_fog.Volume()) {
+        const glm::mat4& v = m_ctx.view;
+        b.fogDepthPlane = -glm::vec4(v[0][2], v[1][2], v[2][2], v[3][2]);
+        b.fogParams = glm::vec4(m_fog.MaxDistance(), 1.0f / glm::vec2(m_ctx.size), 0.0f);
+    }
+    // Another dither each frame only if temporal anti-aliasing averages them (Jimenez's offset, a cycle of 64).
+    if (!probeCapture && rs.getTaaEnabled()) b.noise.x = 5.588238f * float(m_ctx.frame % 64);
 
     return rhi::D().AllocTransient(&b, sizeof(b));
 }
@@ -906,7 +887,7 @@ void RenderSystem::ShadingPass(EntityManager::Query<MeshComponent, Transform>& m
 
     // Additive meshes are left out here: see AdditivePass.
     static std::vector<OpaqueDraw> draws; // render thread only; kept to reuse its capacity
-    GatherOpaqueNearestFirst(meshQuery, cameraPos, ViewFrustum(projection * view), draws);
+    GatherOpaqueNearestFirst(meshQuery, cameraPos, ViewFrustum(projection * view), m_occlusionOn ? &m_occlusion : nullptr, m_occludedCount, draws);
     static std::vector<DrawItem> items;   // render thread only; capacity reused
     items.clear();
     for (const OpaqueDraw& o : draws)
@@ -919,7 +900,7 @@ void RenderSystem::ShadingPass(EntityManager::Query<MeshComponent, Transform>& m
 
 // Light-only meshes (MeshComponent::additive) summed on the shaded scene after ShadingPass: depth-tested against the
 // resolved depth, no depth write, (SRC_ALPHA, ONE) so order doesn't matter; stays HDR for bloom.
-void RenderSystem::AdditivePass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
+bool RenderSystem::AdditivePass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
     const glm::mat4& view,
     const glm::mat4& projection,
     const glm::vec3& cameraPos)
@@ -935,12 +916,66 @@ void RenderSystem::AdditivePass(EntityManager::Query<MeshComponent, Transform>& 
         if (!frustum.MeshVisible(*meshC->mesh, model)) continue;
         visible.push_back({ meshC, model });
     }
-    if (visible.empty()) return;
+    if (visible.empty()) return false;
 
-    rhi::D().BeginRenderPass(ScenePass("Additive"));
+    rhi::RenderPassDesc desc = ScenePass("Additive");
+    if (m_fog.Volume()) desc.reads.push_back(m_fog.Volume());
+    rhi::D().BeginRenderPass(desc);
+    // Of the frame group, the camera and the fog (engine/fog.glsl): light-only shaders need nothing else.
+    rhi::D().SetResources(rhi::kSetFrame, { rhi::BindEntry::Ubo(RenderLayouts::kUboFrame, FrameUniformsFor(cameraPos, false)),
+        rhi::BindEntry::Tex(RenderLayouts::kTexFog, m_fog.Volume()) }, RenderLayouts::Frame());
     // The laser beams share one Material (their state is in MeshComponent::instanceParams): one instanced draw.
     DrawItemsBatched(visible, view, projection, cameraPos, m_passAdditive, true);
     rhi::D().EndRenderPass();
+    return true;
+}
+
+void RenderSystem::ScreenSpaceGIPass()
+{
+    const auto& rs = RenderSettings::instance();
+    static constexpr int kRays[RenderSettings::kSSGIQualityLevels] = { 0, 1, 2, 4 };
+    static constexpr int kIterations[RenderSettings::kSSGIQualityLevels] = { 0, 24, 32, 48 };
+    ScreenSpaceGI::Settings s;
+    s.rays = kRays[rs.getSSGIQuality()];
+    s.iterations = kIterations[rs.getSSGIQuality()];
+    s.intensity = rs.getSSGIIntensity();
+    m_ssgi.Execute(m_ctx, m_hiZ.Result(), m_gbufferAlbedoTex, m_gbufferMaterialTex, s);
+}
+
+void RenderSystem::FogPass(EntityManager& em)
+{
+    const auto& rs = RenderSettings::instance();
+    const VolumetricFogComponent* fog = nullptr;
+    if (rs.getVolumetricsEnabled()) {
+        auto query = em.CreateQuery<VolumetricFogComponent>();
+        for (auto [entity, f] : query) { fog = f; break; }
+    }
+    if (!fog) {
+        m_fog.ReleaseTargets();
+        return;
+    }
+    VolumetricFog::Inputs in;
+    in.lightCullPipe = m_lightCullPipe;
+    in.lights = m_lightSlice;
+    in.lightCount = m_lightCount;
+    in.dirLight = m_dirLightSlice;
+    in.dirShadow = m_dirShadowTex;
+    in.dirShadowCompare = m_dirShadowCmpSampler;
+    in.pointShadow = m_shadowCubeArray;
+    in.pointShadowCompare = m_shadowCmpSampler;
+    in.shadows = m_shadowSlice;
+    in.shadowCount = rs.getPointShadowsEnabled() ? m_shadowCount : 0;
+    in.sunColor = glm::vec3(m_cpuDirLight.colorEnabled) * m_cpuDirLight.directionIntensity.w;
+    // The constant term of the sky's irradiance is the average of its radiance.
+    if (EnvironmentActive() && !m_envProbeData.empty())
+        in.ambient = glm::max(glm::vec3(m_envProbeData[0].sh[0]), glm::vec3(0.0f)) * rs.getEnvIntensity() * fog->skyAmbient;
+    if (m_fog.Build(m_ctx, *fog, rs.getVolumetricsQuality(), in)) {
+        static constexpr int kSharpSamples[VolumetricFog::kQualityLevels] = { 6, 8, 12, 16 };
+        const int sharp = (rs.getVolumetricsSharpShadows() && rs.getDirShadowsEnabled() && m_cpuDirLight.colorEnabled.a > 0.5f)
+            ? kSharpSamples[std::clamp(rs.getVolumetricsQuality(), 0, VolumetricFog::kQualityLevels - 1)] : 0;
+        m_fog.Composite(m_ctx, m_hdrDepthTex, sharp);
+        DumpStage("fog", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
+    }
 }
 
 // glTF BLEND submeshes: not in the GBuffer, the shadow maps or ShadingPass. Drawn here over the finished opaque scene
@@ -948,7 +983,7 @@ void RenderSystem::AdditivePass(EntityManager::Query<MeshComponent, Transform>& 
 // default lighting: the shader skips the SSAO and the Forward+ tile lists for them (both describe the opaque surface
 // behind) and outputs the base colour's alpha. Sorting is per mesh, not per triangle: interpenetrating transparent
 // meshes, or one mesh seen through itself, can still composite out of order.
-void RenderSystem::TransparentPass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
+bool RenderSystem::TransparentPass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
     const glm::mat4& view,
     const glm::mat4& projection,
     const glm::vec3& cameraPos)
@@ -967,7 +1002,7 @@ void RenderSystem::TransparentPass(EntityManager::Query<MeshComponent, Transform
             ? glm::length(c - cameraPos) : glm::length(glm::vec3(model[3]) - cameraPos);
         draws.push_back({ meshC, model, dist });
     }
-    if (draws.empty()) return;
+    if (draws.empty()) return false;
     std::stable_sort(draws.begin(), draws.end(), [](const BlendDraw& a, const BlendDraw& b) { return a.dist > b.dist; });
 
     rhi::RenderPassDesc pass = ScenePass("Transparent");
@@ -980,6 +1015,7 @@ void RenderSystem::TransparentPass(EntityManager::Query<MeshComponent, Transform
             d.meshC->mesh->draw(Mesh::SubMeshFilter::Blend);
     }
     rhi::D().EndRenderPass();
+    return true;
 }
 
 // SSR at its resolution scale: sanitised reduced-res scene copy (+ mips for rough surfaces), trace into m_ssrTraceTex,
@@ -1002,117 +1038,34 @@ void RenderSystem::SSRPass(const glm::mat4& projection)
     c.projection = projection;
     c.invProjection = invProjection;
     c.scale = m_ssrScale;
-    c.steps = rs.getSSRSteps();
+    // Half of them each frame when the result is averaged over time: the dither covers the gaps between steps.
+    c.steps = m_ctx.velocity ? std::max(rs.getSSRSteps() / 2, 8) : rs.getSSRSteps();
+    rhi::Pipeline tracePipe = m_ssrPipe;
+    std::vector<E> traceInputs = { E::Tex(0, m_ssrSceneTex), E::Tex(1, m_gbufferDepthTex), E::Tex(2, m_gbufferNormalTex),
+        E::Tex(3, m_gbufferMaterialTex), E::Tex(4, m_gbufferAlbedoTex), E::Tex(5, SSRLinearDepthTex()) };
+    if (const rhi::Pipeline hiZ = m_ssrHiZPipe[m_ssrScale >> 1]; rs.getSSRHiZ() && hiZ && m_hiZ.Result()) {
+        tracePipe = hiZ;
+        traceInputs.push_back(E::Tex(6, m_hiZ.Result()));
+        c.steps = std::max(rs.getSSRSteps(), 48);   // from cell to cell: it uses up to as many as it needs
+    }
     c.maxDistance = rs.getSSRMaxDistance();
     c.thickness = rs.getSSRThickness();
     c.maxRoughness = rs.getSSRMaxRoughness();
     c.intensity = rs.getSSRIntensity();
     c.maxLod = (float)(m_ssrSceneMips - 1);
-    FullscreenPass("SSRTrace", m_ssrTraceTex, m_ssrPipe,
-        { E::Tex(0, m_ssrSceneTex), E::Tex(1, m_gbufferDepthTex), E::Tex(2, m_gbufferNormalTex), E::Tex(3, m_gbufferMaterialTex),
-          E::Tex(4, m_gbufferAlbedoTex), E::Tex(5, SSRLinearDepthTex()) }, c, rhi::LoadOp::Clear);
+    c.noise = TemporalAccumulator::NoiseOffset(m_ctx);
+    FullscreenPass("SSRTrace", m_ssrTraceTex, tracePipe, traceInputs, c, rhi::LoadOp::Clear);
+
+    // Averaged over time, on reflections that change their dither each frame.
+    const rhi::Texture trace = m_ssrAccumulator.Execute(m_ctx, m_ssrTraceTex, SSRLinearDepthTex(), m_ssrScale);
 
     // 3. Full-res composite, blended over the scene.
     PassUniforms::SsrComposite k{};
     k.invProjection = invProjection;
     k.scale = m_ssrScale;
+    k.fogDistance = m_fog.MaxDistance();   // the scene below is already fogged: the reflections have to be dimmed alike
     FullscreenPass("SSRComposite", m_hdrColorTex, m_ssrCompositePipe,
-        { E::Tex(0, m_ssrTraceTex), E::Tex(1, SSRLinearDepthTex()), E::Tex(2, m_gbufferDepthTex) }, k, rhi::LoadOp::Load);
-}
-
-// Velocity -> tile max -> neighbour max -> gather (see CompileMotionBlurShaders). Reads a copy of the HDR scene and
-// writes the blurred result back into it, only where something near moves (the gather discards elsewhere).
-void RenderSystem::MotionBlurPass(const glm::mat4& viewProjection, float deltaTime)
-{
-    const auto& rs = RenderSettings::instance();
-    // First frame: no previous camera to compare with. Strength 0: nothing to blur.
-    if (!m_hasPrevViewProjection || rs.getMotionBlurStrength() <= 0.0f)
-        return;
-    using E = rhi::BindEntry;
-
-    // Shutter open for strength x a 60 FPS frame; expressed relative to this frame so the blur length is the same
-    // at any frame rate.
-    const float shutterSeconds = rs.getMotionBlurStrength() / 60.0f;
-
-    // 1. Velocity (camera + object), as a clamped blur radius in pixels.
-    PassUniforms::BlurVelocity v{};
-    v.invViewProjection = glm::inverse(viewProjection);
-    v.prevViewProjection = m_prevViewProjection;
-    v.exposureScale = shutterSeconds / std::max(deltaTime, 1e-4f);
-    v.maxRadius = (float)m_mbTile;
-    FullscreenPass("BlurVelocity", m_mbVelocityTex, m_mbVelocityPipe, { E::Tex(0, m_gbufferDepthTex), E::Tex(1, m_gbufferVelocityTex) }, v);
-
-    // 2. Largest velocity per tile.
-    PassUniforms::BlurTileMax t{};
-    t.tile = m_mbTile;
-    FullscreenPass("BlurTileMax", m_mbTileMaxTex, m_mbTileMaxPipe, { E::Tex(0, m_mbVelocityTex) }, t);
-
-    // 3. ...and over each tile's 3x3 neighbourhood: any blur that can reach a pixel starts at most one tile away. (No
-    // parameters of its own.)
-    FullscreenPass("BlurNeighborMax", m_mbNeighborMaxTex, m_mbNeighborMaxPipe, { E::Tex(0, m_mbTileMaxTex) }, t);
-
-    // 4. Source copy of the scene: the gather reads it while writing into the scene.
-    rhi::D().CopyTexture(m_hdrColorTex, 0, 0, 0, 0, m_mbSourceTex, 0, 0, 0, 0, m_screenW, m_screenH);
-
-    // 5. Gather.
-    PassUniforms::BlurGather g{};
-    g.depthScale = m_ssaoScale;
-    g.tile = m_mbTile;
-    g.samples = rs.getMotionBlurSamples();
-    FullscreenPass("BlurGather", m_hdrColorTex, m_mbGatherPipe,
-        { E::Tex(0, m_mbSourceTex), E::Tex(1, m_mbVelocityTex), E::Tex(2, m_mbNeighborMaxTex), E::Tex(3, m_linearDepthTex) },
-        g, rhi::LoadOp::Load);
-}
-
-void RenderSystem::TonemapPass()
-{
-    const auto& rs = RenderSettings::instance();
-    using E = rhi::BindEntry;
-    const bool bloomOn = rs.getBloomEnabled() && m_bloomPingTex;
-
-    PassUniforms::Tonemap c{};
-    c.bloomStrength = rs.getBloomStrength();
-    c.exposure = rs.getExposure();
-    c.gamma = rs.getGamma();
-    c.A = rs.getFilmicShoulder();
-    c.B = rs.getFilmicLinearStrength();
-    c.C = rs.getFilmicLinearAngle();
-    c.D = rs.getFilmicToeStrength();
-    c.E = rs.getFilmicToeNumerator();
-    c.F = rs.getFilmicToeDenominator();
-    c.W = rs.getFilmicLinearWhite();
-    c.bloomEnabled = bloomOn ? 1 : 0;
-    c.filmicEnabled = rs.getFilmicEnabled() ? 1 : 0;
-    FullscreenPass("Tonemap", m_ldrTex, m_tonemapPipe,
-        { E::Tex(0, m_hdrColorTex), E::Tex(1, bloomOn ? m_bloomPingTex : m_whiteTex) }, c);
-}
-
-void RenderSystem::BloomPass()
-{
-    const auto& rs = RenderSettings::instance();
-    using E = rhi::BindEntry;
-    const glm::vec2 halfTexel(1.0f / float(std::max(1, m_screenW / 2)), 1.0f / float(std::max(1, m_screenH / 2)));
-
-    PassUniforms::BloomThreshold t{};
-    t.threshold = rs.getBloomThreshold();
-    FullscreenPass("BloomThreshold", m_bloomThreshTex, m_bloomThreshPipe, { E::Tex(0, m_hdrColorTex) }, t);
-
-    auto kawase = [&](rhi::Texture src, rhi::Texture dst, const glm::vec2& texel, int iteration) {
-        PassUniforms::BloomKawase k{};
-        k.texelSize = texel;
-        k.iteration = iteration;
-        FullscreenPass("BloomBlur", dst, m_bloomKawasePipe, { E::Tex(0, src) }, k);
-    };
-    kawase(m_bloomThreshTex, m_bloomPingTex, glm::vec2(1.0f / float(m_screenW), 1.0f / float(m_screenH)), 0);
-
-    // Ping-pong; the result ends in m_bloomPingTex.
-    rhi::Texture src = m_bloomPingTex, dst = m_bloomPongTex;
-    const int passes = rs.getBloomPasses();
-    for (int i = 1; i <= passes; ++i) {
-        kawase(src, dst, halfTexel, i);
-        std::swap(src, dst);
-    }
-    if (src != m_bloomPingTex) kawase(m_bloomPongTex, m_bloomPingTex, halfTexel, 0);
+        { E::Tex(0, trace), E::Tex(1, SSRLinearDepthTex()), E::Tex(2, m_gbufferDepthTex), E::Tex(3, m_fog.Volume()) }, k, rhi::LoadOp::Load);
 }
 
 // Draws the render-resolution LDR image over `target`. In Bilinear mode that is the window, sampling with vUV
@@ -1129,7 +1082,7 @@ void RenderSystem::FXAAPass(rhi::Texture target)
         return;
     }
     PassUniforms::Fxaa c{};
-    c.texelSize = glm::vec2(1.0f / float(m_screenW), 1.0f / float(m_screenH));
+    c.texelSize = glm::vec2(1.0f / float(m_postSize.x), 1.0f / float(m_postSize.y));
     c.subpix = rs.getFXAASubpix();
     c.edgeThreshold = rs.getFXAAEdgeThreshold();
     c.edgeThresholdMin = rs.getFXAAEdgeThresholdMin();
@@ -1141,9 +1094,9 @@ void RenderSystem::FXAAPass(rhi::Texture target)
 // also past 2x per axis (NVScalerUpdateConfig rejects it); Nearest works both ways.
 UpscaleMode RenderSystem::ActiveUpscaleMode() const
 {
-    if (m_screenW == m_outputW && m_screenH == m_outputH) return UpscaleMode::Bilinear;
+    if (m_postSize.x == m_outputW && m_postSize.y == m_outputH) return UpscaleMode::Bilinear;
 
-    const bool upscaling = m_screenW <= m_outputW && m_screenH <= m_outputH;
+    const bool upscaling = m_postSize.x <= m_outputW && m_postSize.y <= m_outputH;
     switch (RenderSettings::instance().getUpscaleMode()) {
     case UpscaleMode::Nearest:
         return UpscaleMode::Nearest;
@@ -1152,7 +1105,7 @@ UpscaleMode RenderSystem::ActiveUpscaleMode() const
             return UpscaleMode::FSR1;
         return UpscaleMode::Bilinear;
     case UpscaleMode::NIS:
-        if (m_nisPipe && upscaling && m_screenW * 2 >= m_outputW && m_screenH * 2 >= m_outputH)
+        if (m_nisPipe && upscaling && m_postSize.x * 2 >= m_outputW && m_postSize.y * 2 >= m_outputH)
             return UpscaleMode::NIS;
         return UpscaleMode::Bilinear;
     default:
@@ -1176,8 +1129,8 @@ void RenderSystem::FSRPass(rhi::Texture inputTex)
 
     PassUniforms::FsrEasu easu{};
     FsrEasuCon(easu.con0, easu.con1, easu.con2, easu.con3,
-        static_cast<AF1>(m_screenW), static_cast<AF1>(m_screenH),   // viewport inside the input: all of it
-        static_cast<AF1>(m_screenW), static_cast<AF1>(m_screenH),   // input texture size
+        static_cast<AF1>(m_postSize.x), static_cast<AF1>(m_postSize.y),   // viewport inside the input: all of it
+        static_cast<AF1>(m_postSize.x), static_cast<AF1>(m_postSize.y),   // input texture size
         static_cast<AF1>(m_outputW), static_cast<AF1>(m_outputH));  // output size
     FullscreenPass("FSR EASU", m_upscaleOutTex, m_fsrEasuPipe, { rhi::BindEntry::Tex(0, inputTex) }, easu);
 
@@ -1195,7 +1148,7 @@ void RenderSystem::NISPass(rhi::Texture inputTex)
 {
     NISConfig config{};
     if (!NVScalerUpdateConfig(config, RenderSettings::instance().getNISSharpness(),
-            0, 0, m_screenW, m_screenH, m_screenW, m_screenH,     // input viewport: all of it
+            0, 0, m_postSize.x, m_postSize.y, m_postSize.x, m_postSize.y,     // input viewport: all of it
             0, 0, m_outputW, m_outputH, m_outputW, m_outputH)) {  // output viewport: all of it
         // Out of NIS's 1x-2x range (ActiveUpscaleMode already filters it): plain bilinear instead.
         CopyPass(inputTex, rhi::D().BackBuffer(), false);

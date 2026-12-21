@@ -18,6 +18,8 @@ layout(location = 4) in vec3 vN;
 // -------------------------------------------------------
 #ifndef GBUFFER_PASS
 layout(location = 0) out vec4 FragColor;
+#else
+layout(location = 5) in vec3 vPrevWorldPos;
 #endif
 
 // ---- Texture units ----
@@ -499,6 +501,7 @@ void main()
     // Waves (fluid.vert) and ripples reach SSAO/SSR. hasEnvReflection = true: SSR replaces the sky fallback below
     // where its rays hit instead of adding on top of it.
     WriteGBuffer(N, uRoughness, 0.0, albedo, true);
+    WriteObjectVelocity(vWorldPos, vPrevWorldPos);
 #else
     vec3 V = normalize(uCameraPos - vWorldPos);
 

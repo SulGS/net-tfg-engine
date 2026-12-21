@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
 	// --gl-debug / --vk-debug: OpenGL debug context or Vulkan validation layers, driver errors go to the log (same as
 	// NETTFG_GL_DEBUG=1 / NETTFG_VK_DEBUG=1; the layers come with the Vulkan SDK).
 	// --renderer=vulkan|opengl: graphics API to try first this launch (default: the settings' choice, Vulkan).
-	// --debug: debug keys on (F1..F5 quality preset, F6 capture per upscaler, F7 capture per preset, F9 freeze scene,
+	// --debug: debug keys on (F1..F5 quality preset, F6 capture per upscaler, F7 capture per preset, F8 capture per anti-aliasing technique, F9 freeze scene,
 	// F11 final frame capture,
 	// F12 render dump; see
 	// Utils/DebugKeys.hpp). Without it those keys do nothing.
@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
 		}
 		else if (arg == "--debug") {
 			DebugKeys::Enable();
-			Debug::Info("Client") << "--debug: debug keys on (F1-F5 preset, F6 upscaler captures, F7 preset captures, F9 freeze, F11 capture, F12 render dump)\n";
+			Debug::Info("Client") << "--debug: debug keys on (F1-F5 preset, F6 upscaler captures, F7 preset captures, F8 anti-aliasing captures, F9 freeze, F11 capture, F12 render dump)\n";
 		}
 	}
 	g_matchmaker.SetServer(matchmaker);

@@ -1142,7 +1142,9 @@ void RenderSystem::ReleasePendingSH()
 bool RenderSystem::IsEnvironmentSettled() const
 {
     if (needsReinit) return false;
-    if (m_envCapLayer >= 0 || !m_envPendingSH.empty()) return false;
+    if (m_envCapLayer >= 0) return false;
+    for (const PendingSH& p : m_envPendingSH)   // a pool of slots: what counts is whether any is in flight
+        if (p.read) return false;
     const size_t probes = std::min(static_cast<size_t>(m_envProbeCount) + 1, m_envProbeDirty.size());
     for (size_t i = 1; i < probes; ++i)
         if (m_envProbeDirty[i] || !m_envProbeReady[i]) return false;

@@ -5,7 +5,10 @@ void RenderSystem::Init(int screenW, int screenH, int outputW, int outputH)
     const auto& rs = RenderSettings::instance();
     MAX_LIGHTS = rs.getMaxLights();
     MAX_SHADOW_LIGHTS = rs.getMaxShadowLights();
-    m_msaaSamples = rs.getMsaaSamples();
+    m_msaaRequested = rs.getMsaaSamples();
+    m_asyncRequested = RenderSettings::instance().getAsyncComputeEnabled();
+    m_msaaSamples = m_msaaRequested;
+    m_hasPrevViewProjection = false;
 
     const int maxSamples = std::max(1, rhi::D().Info().maxSamples);
     if (m_msaaSamples > maxSamples) {
@@ -22,13 +25,12 @@ void RenderSystem::Init(int screenW, int screenH, int outputW, int outputH)
     InitMSAATargets();
     InitHDRTargets();
     InitGBufferTargets();
-    InitLDRTarget();
     InitMeshPasses();
 
     {
         const uint8_t white = 255;
-        m_whiteTex = rhi::CreateTexture2D(rhi::Format::R8, 1, 1, 1, rhi::SamplerDesc::NearestClamp(),
-            rhi::PixelFormat::R8, &white, "White");
+        m_whiteTex = PassUtils::MakeTarget(rhi::Format::R8, 1, 1, rhi::Filter::Nearest, "White", 1, AsyncTargets());
+        rhi::D().UploadTexture(m_whiteTex, 0, 0, 0, 0, 1, 1, rhi::PixelFormat::R8, &white);
     }
     EnsureEffectTargets();
 
@@ -37,17 +39,28 @@ void RenderSystem::Init(int screenW, int screenH, int outputW, int outputH)
     CompileGBufferShader();
     CompileShadowShader();
     CompileDirShadowShader();
-    CompileTonemapShader();
-    CompileBloomShaders();
     CompileFXAAShader();
-    CompileSSAOShaders();
+    CompileLinearDepthShader();
     CompileSSRShader();
-    CompileMotionBlurShaders();
     CompileFSRShaders();
     CompileNISShader();
     CompileLightCullShader();
     CompileCopyShader();
     CompileEnvironmentShaders();
+    m_velocityPass.Init();
+    m_taa.Init();
+    m_motionBlur.Init();
+    m_sceneScaler.Init();
+    m_bloom.Init();
+    m_autoExposure.Init();
+    m_tonemapper.Init();
+    m_fog.Init();
+    m_ao.Init();
+    m_contactShadows.Init();
+    m_ssrAccumulator.Init(TemporalAccumulator::Kind::Color);
+    m_hiZ.Init();
+    m_ssgi.Init();
+    m_decals.Init();
     InitScreenQuad();
     InitEnvironment();   // renders the BRDF LUT: needs the quad and the env shaders
 }
@@ -66,6 +79,7 @@ void RenderSystem::Resize(int screenW, int screenH, int outputW, int outputH)
 
     m_screenW = screenW;
     m_screenH = screenH;
+    m_hasPrevViewProjection = false;
 
     rhi::Release(m_msaaColorTex);
     rhi::Release(m_msaaDepthTex);
@@ -84,11 +98,7 @@ void RenderSystem::Resize(int screenW, int screenH, int outputW, int outputH)
 
     // Recreated at the new size, if their effects are on.
     DeleteScreenSpace();
-    DeleteBloom();
     EnsureEffectTargets();
-
-    rhi::Release(m_ldrTex);
-    InitLDRTarget();
 
     // Dir shadow map resolution does not depend on screen size � no resize needed.
 }
@@ -111,6 +121,10 @@ void RenderSystem::Update(EntityManager& entityManager,
     bool /*isServer*/,
     float deltaTime)
 {
+    // The targets and pipelines of the scene are built for a sample count, which temporal anti-aliasing also decides.
+    if (RenderSettings::instance().getMsaaSamples() != m_msaaRequested) needsReinit = true;
+    // Which queues may use a texture is fixed when it is created.
+    if (RenderSettings::instance().getAsyncComputeEnabled() != m_asyncRequested) needsReinit = true;
 	if (needsReinit) {
         // Free the current set first: Init() generates every object anew (shadow maps included, at the new settings).
         ReleaseGPUResources();
@@ -150,13 +164,15 @@ void RenderSystem::Update(EntityManager& entityManager,
         rhi::D().BeginRenderPass(clear);
         rhi::D().EndRenderPass();
         m_gpuTimer.AbortFrame();
+        m_hasPrevViewProjection = false;
         entityManager.releaseMutex();
         return;
     }
 
     glm::mat4 view = activeCamera->getViewMatrix();
-    glm::mat4 projection = activeCamera->getProjectionMatrix();
     glm::vec3 cameraPos = cameraTransform->getPosition();
+    BeginFrameContext(*activeCamera, view, cameraPos, deltaTime);
+    const glm::mat4 projection = m_ctx.projection;   // jittered with temporal anti-aliasing
 
     auto meshQuery = entityManager.CreateQuery<MeshComponent, Transform>();
     // Last frame's transient data is gone.
@@ -186,25 +202,58 @@ void RenderSystem::Update(EntityManager& entityManager,
     // Only does work when they changed or captures are pending.
     EnvironmentPass(entityManager, meshQuery);
 
-    // The GBuffer only feeds SSAO/SSR/motion blur: with all of them off, skip the whole extra geometry pass.
-    const bool screenSpace = rs.getSSAOEnabled() || rs.getSSREnabled() || rs.getMotionBlurEnabled();
+    // The GBuffer only feeds SSAO/SSR/motion blur/TAA: with all of them off, skip the whole extra geometry pass.
+    const bool taa = rs.getTaaEnabled();
+    const bool contactShadows = rs.getContactShadowsEnabled() && m_cpuDirLight.colorEnabled.a > 0.5f && m_contactShadowLength > 0.0f;
+    const bool ssgi = rs.getSSGIQuality() > 0 && m_hiZ.Available();
+    const bool velocity = taa || rs.getMotionBlurEnabled() || rs.getSSAOEnabled() || rs.getSSREnabled() || ssgi;   // the last three average over time
+    const ViewFrustum frustum(projection * view);
+    const bool decals = rs.getDecalsEnabled()
+        && m_decals.Gather(entityManager, [&](const glm::vec3& c, float r) { return frustum.SphereVisible(c, r); });
+    if (!decals) m_decals.ReleaseTargets();
+    m_occlusionOn = rs.getOcclusionCullingEnabled() && m_hiZ.Available();
+    m_occludedCount = 0;
+    if (m_occlusionOn) m_occlusion.BeginFrame(m_ctx);
+    else               m_occlusion.Release();
+    const bool hiZ = m_occlusionOn || ssgi || (rs.getSSREnabled() && rs.getSSRHiZ());
+    const bool screenSpace = velocity || contactShadows || decals || hiZ;
     m_gpuTimer.Mark("GBuffer");
     m_gbufferDepthReady = screenSpace;
     if (screenSpace) {
         GBufferPass(meshQuery, view, projection);
+        m_ctx.depth = m_gbufferDepthTex;
+        m_ctx.normal = m_gbufferNormalTex;
+        if (velocity) m_ctx.velocity = m_velocityPass.Execute(m_ctx, m_gbufferVelocityTex);
         // At the SSAO scale: SSAO and motion blur read it, and SSR too when its scale is the same.
-        LinearDepthPass(projection, m_linearDepthTex, m_ssaoScale);
+        if (m_linearDepthTex) LinearDepthPass(projection, m_linearDepthTex, m_ssaoScale);
         if (m_ssrLinearDepthTex && rs.getSSREnabled())
             LinearDepthPass(projection, m_ssrLinearDepthTex, m_ssrScale);
+        if (decals) {
+            m_gpuTimer.Mark("Decals");
+            m_decals.Execute(m_ctx, m_gbufferNormalTex, m_gbufferMaterialTex, m_gbufferAlbedoTex);
+        }
+        if (hiZ) {
+            m_gpuTimer.Mark("HiZ");
+            m_hiZ.Execute(m_ctx);
+            if (m_occlusionOn) m_occlusion.Submit(m_ctx, m_hiZ.Result());
+        }
         DumpStage("gbuffer_normal", StageImage::Normals, m_gbufferNormalTex, m_screenW, m_screenH);
         DumpStage("gbuffer_depth", StageImage::Depth, m_gbufferDepthTex, m_screenW, m_screenH);
     }
 
     // Needs only the GBuffer; ShadingPass samples its result (all 1.0 when SSAO is off).
     m_gpuTimer.Mark("SSAO");
-    SSAOPass(projection);
-    if (rs.getSSAOEnabled())
-        DumpStage("ssao_buffer", StageImage::Grey, m_ssaoBlurTex, m_ssaoW, m_ssaoH);
+    AmbientOcclusionPass();
+    if (m_ao.Result())
+        DumpStage("ssao_buffer", StageImage::Grey, m_ao.Result(), m_ssaoW, m_ssaoH);
+
+    m_gpuTimer.Mark("ContactShadows");
+    if (contactShadows) {
+        m_contactShadows.Execute(m_ctx, glm::vec3(m_cpuDirLight.directionIntensity), m_contactShadowLength, 12);
+        DumpStage("contact_shadows", StageImage::Grey, m_contactShadows.Result(), m_screenW, m_screenH);
+    } else {
+        m_contactShadows.ReleaseTargets();
+    }
 
     m_gpuTimer.Mark("PointShadows");
     m_shadowCasterDraws = 0;
@@ -215,7 +264,7 @@ void RenderSystem::Update(EntityManager& entityManager,
 
     m_gpuTimer.Mark("DirShadows");
     if (rs.getDirShadowsEnabled())
-        DirShadowPass(meshQuery, view, projection,          // directional light cascaded shadows
+        DirShadowPass(meshQuery, view, m_ctx.projectionNoJitter,   // cascaded shadows: fitted to a steady frustum
             activeCamera->getNearPlane(), activeCamera->getFarPlane());
 
     // Forward+ light lists: needs this frame's lights and, when it ran, the GBuffer depth.
@@ -223,21 +272,36 @@ void RenderSystem::Update(EntityManager& entityManager,
     LightCullPass(view, projection);
 
     // SSAO has no pass of its own on the scene: the materials multiply their ambient by it while shading. To see what it
-    // adds, the dump frame is shaded once more first with the AO at 1.0 (as if it were off), then SSAO is recomputed.
+    // adds, the dump frame is shaded once more first without it.
     if (!m_stageDumpDir.empty() && rs.getSSAOEnabled()) {
-        ClearSSAO();
+        m_hideAO = true;
         ShadingPass(meshQuery, view, projection, cameraPos);
         DumpStage("shading_no_ssao", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
-        SSAOPass(projection);
+        m_hideAO = false;
     }
 
     m_gpuTimer.Mark("Shading");
     ShadingPass(meshQuery, view, projection, cameraPos);
     DumpStage(rs.getSSAOEnabled() ? "shading_ssao" : "shading", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
 
+    if (ssgi) {
+        m_gpuTimer.Mark("SSGI");
+        ScreenSpaceGIPass();
+        if (m_ssgi.Result()) DumpStage("ssgi_light", StageImage::HDR, m_ssgi.Result(), (m_screenW + 1) / 2, (m_screenH + 1) / 2);
+        DumpStage("ssgi", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
+    }
+
+    // Over the opaque scene, by its depth. What is drawn from here on has a place of its own in the fog and looks it up.
+    m_gpuTimer.Mark("Fog");
+    FogPass(entityManager);
+
     // Before the particles so their distortion pass (which copies the scene) sees the beams too.
     m_gpuTimer.Mark("Additive");
-    AdditivePass(meshQuery, view, projection, cameraPos);
+    // None of what follows writes a velocity: temporal anti-aliasing is told where the image changed (TemporalAA.hpp).
+    // Not across SSR, whose reflections do belong to the surface below them.
+    if (taa) m_taa.BeginReactive(m_ctx);
+    const bool additiveDrew = AdditivePass(meshQuery, view, projection, cameraPos);
+    if (taa) m_taa.EndReactive(m_ctx, additiveDrew);
     DumpStage("additive", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
 
     // After the beams so they show up in reflections; before the particles, which aren't in the GBuffer and would
@@ -250,38 +314,68 @@ void RenderSystem::Update(EntityManager& entityManager,
 
     // Alpha-blended surfaces: not in the GBuffer either, so after SSR for the same reason as the particles.
     m_gpuTimer.Mark("Transparent");
-    TransparentPass(meshQuery, view, projection, cameraPos);
+    if (taa) m_taa.BeginReactive(m_ctx);
+    const bool transparentDrew = TransparentPass(meshQuery, view, projection, cameraPos);
 
     m_gpuTimer.Mark("Particles");
     if (m_particleSystem) {
-        m_particleSystem->Draw(view, projection, m_hdrColorTex, m_hdrDepthTex);
+        m_particleSystem->Draw(view, projection, m_hdrColorTex, m_hdrDepthTex, m_fog.Volume(), m_fog.MaxDistance());
         DumpStage("particles", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
     }
 
+    // The scene is finished; everything after this is the camera and the film.
+    if (taa) {
+        m_gpuTimer.Mark("TAA");
+        m_taa.EndReactive(m_ctx, transparentDrew || (m_particleSystem && m_particleSystem->HasVisible()));
+        m_taa.Execute(m_ctx, rs.getTaaSharpness());
+        DumpStage("taa", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
+    }
+
+    HandOverScene();
+
     // On the finished HDR scene (particles and beams included) and before bloom, so bright streaks bloom too.
-    const glm::mat4 viewProjection = projection * view;
     m_gpuTimer.Mark("MotionBlur");
     if (rs.getMotionBlurEnabled()) {
-        MotionBlurPass(viewProjection, deltaTime);
-        DumpStage("motion_blur", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
+        m_motionBlur.Execute(m_ctx, m_linearDepthTex, m_ssaoScale, rs.getMotionBlurStrength(), rs.getMotionBlurSamples());
+        DumpStage("motion_blur", StageImage::HDR, m_ctx.color, m_postSize.x, m_postSize.y);
     }
-    m_prevViewProjection = viewProjection;
+    m_prevViewProjection = m_ctx.viewProjectionNoJitter;
     m_hasPrevViewProjection = true;
 
     // Bloom doesn't touch the scene (the tonemap shader adds it): dumped as the blurred bloom alone (half res), then
     // the scene with it added the way the tonemap does.
     m_gpuTimer.Mark("Bloom");
     if (rs.getBloomEnabled()) {
-        BloomPass();
-        DumpStage("bloom_blur", StageImage::HDR, m_bloomPingTex, std::max(1, m_screenW / 2), std::max(1, m_screenH / 2));
-        DumpStage("bloom", StageImage::HDRBloom, m_hdrColorTex, m_screenW, m_screenH);
+        BloomPass::Settings bloom;
+        bloom.threshold = rs.getBloomThreshold();
+        bloom.levels = rs.getBloomPasses();
+        m_bloom.Execute(m_ctx, bloom);
+        DumpStage("bloom_blur", StageImage::HDR, m_bloom.Result(), std::max(1, m_postSize.x / 2), std::max(1, m_postSize.y / 2));
+        DumpStage("bloom", StageImage::HDRBloom, m_ctx.color, m_postSize.x, m_postSize.y);
     }
 
     m_gpuTimer.Mark("Tonemap+AA+Scale");
-    TonemapPass();
-    DumpStage("tonemap", StageImage::LDR, m_ldrTex, m_screenW, m_screenH);
+    PostProcessComponent post;
+    {
+        auto postQuery = entityManager.CreateQuery<PostProcessComponent>();
+        for (auto [entity, p] : postQuery) { post = *p; break; }
+    }
+    rhi::Texture exposure;
+    if (post.autoExposure) {
+        AutoExposure::Settings s;
+        s.minEV = post.autoExposureMinEV;
+        s.maxEV = post.autoExposureMaxEV;
+        s.speedBrighten = post.autoExposureBrightenSpeed;
+        s.speedDarken = post.autoExposureDarkenSpeed;
+        exposure = m_autoExposure.Execute(m_ctx, s);
+    } else {
+        m_autoExposure.ReleaseTargets();
+    }
+    PassUtils::EnsureTarget(m_ldrTex, rhi::Format::RGBA8, m_postSize.x, m_postSize.y, rhi::Filter::Linear, "LDR");
+    m_tonemapper.Execute(m_ctx, post, m_bloom.Result(), rs.getBloomStrength(), exposure, m_ldrTex);
+    DumpStage("tonemap", StageImage::LDR, m_ldrTex, m_postSize.x, m_postSize.y);
 
-    // Bilinear: FXAA straight to the window, scaling as it samples. Nearest/FSR/NIS: FXAA (if on) at render resolution
+    // Bilinear: FXAA straight to the window, scaling as it samples. Nearest/FSR/NIS: FXAA (if on) before scaling,
     // into the pre-scale target first, so the scaler works on the already anti-aliased image.
     const UpscaleMode upscale = ActiveUpscaleMode();
     if (upscale == UpscaleMode::Bilinear) {
@@ -295,7 +389,7 @@ void RenderSystem::Update(EntityManager& entityManager,
         if (rs.getFXAAEnabled()) {
             FXAAPass(m_preScaleTex);
             scaleTex = m_preScaleTex;
-            DumpStage("fxaa", StageImage::LDR, m_preScaleTex, m_screenW, m_screenH);
+            DumpStage("fxaa", StageImage::LDR, m_preScaleTex, m_postSize.x, m_postSize.y);
         }
 
         switch (upscale) {
@@ -321,6 +415,50 @@ void RenderSystem::Update(EntityManager& entityManager,
     entityManager.releaseMutex();
 }
 
+void RenderSystem::HandOverScene()
+{
+    // Only upwards: shrinking (rendering above the window's resolution) belongs at the very end, on the finished image.
+    const glm::ivec2 out = m_ctx.outputSize;
+    if (RenderSettings::instance().getPostAtOutputResolution() && out != m_ctx.size && out.x >= m_ctx.size.x && out.y >= m_ctx.size.y) {
+        m_gpuTimer.Mark("SceneScale");
+        m_ctx.color = m_sceneScaler.Execute(m_ctx, out);
+        DumpStage("scene_scaled", StageImage::HDR, m_ctx.color, out.x, out.y);
+    } else {
+        m_sceneScaler.ReleaseTargets();
+    }
+    m_postSize = PassUtils::SizeOf(m_ctx.color);
+}
+
+void RenderSystem::BeginFrameContext(Camera& camera, const glm::mat4& view, const glm::vec3& cameraPos, float deltaTime)
+{
+    FrameContext c;
+    c.frame = ++m_frame;
+    c.deltaTime = deltaTime;
+    c.size = glm::ivec2(m_screenW, m_screenH);
+    c.outputSize = glm::ivec2(m_outputW, m_outputH);
+    c.asyncCompute = AsyncTargets();
+    c.view = view;
+    c.projectionNoJitter = camera.getProjectionMatrix();
+    if (RenderSettings::instance().getTaaEnabled()) {
+        c.jitter = TemporalAA::JitterFor(m_frame);
+        // Applied after the projection, as an offset in clip space times w: right for any kind of projection.
+        c.projection = glm::translate(glm::mat4(1.0f), glm::vec3(2.0f * c.jitter / glm::vec2(c.size), 0.0f)) * c.projectionNoJitter;
+    } else {
+        c.projection = c.projectionNoJitter;
+    }
+    c.viewProjectionNoJitter = c.projectionNoJitter * view;
+    c.prevViewProjectionNoJitter = m_prevViewProjection;
+    c.cameraPos = cameraPos;
+    c.nearPlane = camera.getNearPlane();
+    c.farPlane = camera.getFarPlane();
+    const bool cut = camera.consumeCut();
+    c.historyValid = m_hasPrevViewProjection && !cut;
+    c.quad = m_quadVBO;
+    c.white = m_whiteTex;
+    c.color = m_hdrColorTex;
+    m_ctx = c;
+}
+
 RenderSystem::~RenderSystem()
 {
     ReleaseGPUResources();
@@ -336,6 +474,22 @@ void RenderSystem::ReleaseGPUResources()
     auto pipe = [](rhi::Pipeline& n)    { rhi::Release(n); };
 
     m_gpuTimer.Release();
+    m_velocityPass.Release();
+    m_taa.Release();
+    m_motionBlur.Release();
+    m_sceneScaler.Release();
+    m_bloom.Release();
+    m_autoExposure.Release();
+    m_tonemapper.Release();
+    m_fog.Release();
+    m_ao.Release();
+    m_contactShadows.Release();
+    m_ssrAccumulator.Release();
+    m_hiZ.Release();
+    m_occlusion.Release();
+    m_ssgi.Release();
+    m_decals.Release();
+    m_ctx = {};
 
     // Point / directional light shadows
     buf(m_lightGridSSBO);
@@ -362,15 +516,10 @@ void RenderSystem::ReleaseGPUResources()
     // SSAO / SSR / motion blur
     DeleteScreenSpace();
     pipe(m_linearDepthPipe);
-    pipe(m_ssaoPipe);
-    pipe(m_ssaoBlurPipe);
     pipe(m_ssrPipe);
+    for (rhi::Pipeline& p : m_ssrHiZPipe) pipe(p);
     pipe(m_ssrCopyPipe);
     pipe(m_ssrCompositePipe);
-    pipe(m_mbVelocityPipe);
-    pipe(m_mbTileMaxPipe);
-    pipe(m_mbNeighborMaxPipe);
-    pipe(m_mbGatherPipe);
     // FSR / NIS
     DeleteScaleTargets();
     pipe(m_fsrEasuPipe);
@@ -383,9 +532,6 @@ void RenderSystem::ReleaseGPUResources()
     tex(m_hdrColorTex);
     tex(m_hdrDepthTex);
     // Post-process shaders
-    pipe(m_tonemapPipe);
-    pipe(m_bloomThreshPipe);
-    pipe(m_bloomKawasePipe);
     pipe(m_fxaaPipe);
     pipe(m_copyPipe);
     // Environment lighting
@@ -398,28 +544,27 @@ void RenderSystem::ReleaseGPUResources()
     pipe(m_envPrefilterPipe);
     pipe(m_envBrdfPipe);
     pipe(m_envEquirectPipe);
-    // Bloom, LDR, AO fallback
-    DeleteBloom();
+    // LDR, AO fallback
     tex(m_ldrTex);
     tex(m_whiteTex);
     // Quad
     buf(m_quadVBO);
 }
 
-void RenderSystem::DeleteBloom()
-{
-    rhi::Release(m_bloomThreshTex);
-    rhi::Release(m_bloomPingTex);
-    rhi::Release(m_bloomPongTex);
-}
-
 void RenderSystem::EnsureEffectTargets()
 {
     const auto& rs = RenderSettings::instance();
 
-    const bool bloom = rs.getBloomEnabled();
-    if (bloom && !m_bloomThreshTex)      InitBloom();
-    else if (!bloom && m_bloomThreshTex) DeleteBloom();
+    if (!rs.getTaaEnabled()) m_taa.ReleaseTargets();
+    if (!rs.getSSAOEnabled()) m_ao.ReleaseTargets();
+    if (!rs.getSSREnabled()) m_ssrAccumulator.ReleaseTargets();
+    if (!rs.getTaaEnabled() && !rs.getMotionBlurEnabled() && !rs.getSSAOEnabled() && !rs.getSSREnabled() && rs.getSSGIQuality() == 0)
+        m_velocityPass.ReleaseTargets();
+    if (rs.getSSGIQuality() == 0) m_ssgi.ReleaseTargets();
+    if (!rs.getOcclusionCullingEnabled() && rs.getSSGIQuality() == 0 && !(rs.getSSREnabled() && rs.getSSRHiZ())) m_hiZ.ReleaseTargets();
+
+    if (!rs.getBloomEnabled()) m_bloom.ReleaseTargets();
+    if (!rs.getMotionBlurEnabled()) m_motionBlur.ReleaseTargets();
 
     // One set for the three: SSAO and SSR share the linear depth, and the motion blur gather reads it too.
     const bool screenSpace = rs.getSSAOEnabled() || rs.getSSREnabled() || rs.getMotionBlurEnabled();

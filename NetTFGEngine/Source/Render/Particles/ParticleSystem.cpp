@@ -26,6 +26,8 @@ static const char* kParticleVert = R"GLSL(
         mat4 uProjection;
         vec2 uViewport;    // distortion
         int  uAlphaMode;   // 0 = procedural, 1 = texture alpha, 2 = luminance mask, 3 = additive
+        float uFogDistance;   // reach of the volumetric fog, 0 = none
+        vec4 uFogMode;        // x = 1: additive blending, so only dimmed by it
     };
 
     layout(location = 0) out vec2 vUV;
@@ -85,12 +87,26 @@ static const char* kParticleFrag = R"GLSL(
     layout(location = 0) out vec4 FragColor;
 
     layout(set = 1, binding = 0) uniform sampler2D uTex;
+    layout(set = 1, binding = 1) uniform sampler3D uFogTex;
     layout(set = 2, binding = 0, std140) uniform Pass {   // ParticlePass
         mat4 uView;
         mat4 uProjection;
         vec2 uViewport;    // distortion
         int  uAlphaMode;   // 0 = procedural, 1 = texture alpha, 2 = luminance mask, 3 = additive
+        float uFogDistance;   // reach of the volumetric fog, 0 = none
+        vec4 uFogMode;        // x = 1: additive blending, so only dimmed by it
     };
+
+    // The fog in front of the sprite (see engine/fog.glsl). 1 / gl_FragCoord.w is the view depth in a perspective view.
+    vec3 Fogged(vec3 color)
+    {
+        if (uFogDistance <= 0.0) return color;
+        float slices = float(textureSize(uFogTex, 0).z);
+        float z   = sqrt(clamp(1.0 / gl_FragCoord.w / uFogDistance, 0.0, 1.0)) * slices;
+        vec4  fog = mix(vec4(0.0, 0.0, 0.0, 1.0),
+            textureLod(uFogTex, vec3(gl_FragCoord.xy / uViewport, (z - 0.5) / slices), 0.0), clamp(z, 0.0, 1.0));
+        return color * fog.a + (uFogMode.x > 0.5 ? vec3(0.0) : fog.rgb);
+    }
 
     float hash(vec2 p)
     {
@@ -164,7 +180,7 @@ static const char* kParticleFrag = R"GLSL(
             else if (uAlphaMode == 2) { rgb = vColor.rgb; a = dot(t.rgb, vec3(0.299, 0.587, 0.114)) * vColor.a; }
             else                      { rgb = t.rgb * vColor.rgb; a = vColor.a; }
 
-            FragColor = vec4(rgb, a);
+            FragColor = vec4(Fogged(rgb), a);
             return;
         }
 
@@ -187,7 +203,7 @@ static const char* kParticleFrag = R"GLSL(
             shape = 1.0 - smoothstep(0.5, 1.0, dist);
         }
 
-        FragColor = vec4(vColor.rgb, vColor.a * shape);
+        FragColor = vec4(Fogged(vColor.rgb), vColor.a * shape);
     }
 )GLSL";
 
@@ -206,6 +222,8 @@ static const char* kDistortionFrag = R"GLSL(
         mat4 uProjection;
         vec2 uViewport;    // distortion
         int  uAlphaMode;   // 0 = procedural, 1 = texture alpha, 2 = luminance mask, 3 = additive
+        float uFogDistance;   // reach of the volumetric fog, 0 = none
+        vec4 uFogMode;        // x = 1: additive blending, so only dimmed by it
     };
 
     void main()
@@ -254,7 +272,8 @@ namespace {
 struct ParticlePass {
     glm::mat4 view, projection;
     glm::vec2 viewport;
-    int32_t   alphaMode; int32_t pad = 0;
+    int32_t   alphaMode; float fogDistance;
+    glm::vec4 fogMode{ 0.0f };
 };
 }
 
@@ -347,7 +366,8 @@ void ParticleSystem::Update(EntityManager& entityManager,
 }
 
 // Draw — upload and issue draw calls per batch
-void ParticleSystem::Draw(const glm::mat4& view, const glm::mat4& projection, rhi::Texture color, rhi::Texture depth)
+void ParticleSystem::Draw(const glm::mat4& view, const glm::mat4& projection, rhi::Texture color, rhi::Texture depth,
+    rhi::Texture fog, float fogDistance)
 {
     if (!m_blendPipe || !m_additivePipe) return;
     const rhi::TextureDesc* size = rhi::D().GetTextureDesc(color);
@@ -383,14 +403,16 @@ void ParticleSystem::Draw(const glm::mat4& view, const glm::mat4& projection, rh
     pass.colors = { target };
     pass.depth.texture = depth;
     if (anyDistortion) pass.reads = { m_sceneTex };
+    if (fog) pass.reads.push_back(fog);
     d.BeginRenderPass(pass);
 
-    ParticlePass uniforms{ view, projection, glm::vec2(static_cast<float>(w), static_cast<float>(h)), 0 };
+    ParticlePass uniforms{ view, projection, glm::vec2(static_cast<float>(w), static_cast<float>(h)), 0, fog ? fogDistance : 0.0f };
     auto drawBatch = [&](const Batch& b, rhi::Pipeline pipe, rhi::Texture tex) {
         if (b.data.empty()) return;
         d.SetPipeline(pipe);
-        d.SetResources(rhi::kSetResources, { rhi::BindEntry::Tex(0, tex) });
+        d.SetResources(rhi::kSetResources, { rhi::BindEntry::Tex(0, tex), rhi::BindEntry::Tex(1, fog) });
         uniforms.alphaMode = b.key.alphaMode;
+        uniforms.fogMode.x = b.key.additive ? 1.0f : 0.0f;
         d.SetConstants(rhi::ConstantSlot::Draw, uniforms);
         d.SetVertexBuffer(0, m_cornerVBO);
         d.SetVertexBuffer(1, rhi::BufferSlice(instances.buffer, instances.offset + static_cast<size_t>(b.first) * sizeof(GPUParticle),

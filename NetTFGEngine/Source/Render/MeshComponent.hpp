@@ -14,7 +14,8 @@ public:
 	bool castShadows = true;
 	// Light-only mesh (beams, glows). Skipped by GBuffer/shadow/opaque passes and summed by RenderSystem::AdditivePass:
 	// (SRC_ALPHA, ONE), depth test without write, so order doesn't matter. Unlit shader: it gets the
-	// per-draw block (DrawUniforms.hpp) and, if it has the parameter, uCameraPos; no frame group (lights, shadows).
+	// per-draw block (DrawUniforms.hpp) and, if it has the parameter, uCameraPos; of the frame group only the
+	// camera and the fog (engine/fog.glsl), no lights or shadows.
 	bool additive = false;
 	// Drawn into reflection probe captures (see ReflectionProbeComponent). Turn off for anything that moves.
 	bool reflectionProbeVisible = true;

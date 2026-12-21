@@ -374,6 +374,7 @@ class VulkanDevice final : public Device
         std::vector<SubState> state;                        // [layer * mips + mip]
         bool              internal = false;                // back buffer: not destroyed by the user
         bool              allSampled = false;              // every subresource sampled-ready (fast path per draw)
+        uint64_t          asyncRead = 0, asyncWrite = 0;   // last async batch that uses it (m_asyncBatch)
     };
     struct VBuffer {
         bool          alive = false;
@@ -439,7 +440,9 @@ class VulkanDevice final : public Device
     struct Chunk { VkBuffer buffer = VK_NULL_HANDLE; VmaAllocation alloc = nullptr; uint8_t* mapped = nullptr; VkDeviceSize size = 0; };
     struct Frame {
         VkCommandPool pool = VK_NULL_HANDLE;
-        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        std::vector<VkCommandBuffer> cmds; size_t cmdsUsed = 0;             // more than one when async work splits the frame
+        VkCommandPool asyncPool = VK_NULL_HANDLE;
+        std::vector<VkCommandBuffer> asyncCmds; size_t asyncCmdsUsed = 0;
         VkFence fence = VK_NULL_HANDLE;
         bool submitted = false;
         uint64_t serial = 0;
@@ -604,6 +607,10 @@ public:
                 }
             }
             if (family < 0) why = "no graphics+compute+present queue";
+            // One that only computes: the hardware's own path for work next to the graphics queue's.
+            int asyncFamily = -1;
+            for (uint32_t i = 0; i < qCount && asyncFamily < 0; ++i)
+                if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) asyncFamily = static_cast<int>(i);
 
             if (!why.empty()) {
                 rejected += std::string(" ") + props.deviceName + " (" + why + ")";
@@ -616,6 +623,7 @@ public:
                 bestScore = score;
                 m_physical = pd;
                 m_queueFamily = static_cast<uint32_t>(family);
+                m_asyncFamily = asyncFamily;
                 m_props = props;
                 m_core13 = core13;
                 m_hasMemoryBudget = HasExtension(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -645,12 +653,15 @@ public:
         f2.features.fragmentStoresAndAtomics = supported.fragmentStoresAndAtomics;
         f2.features.shaderImageGatherExtended = supported.shaderImageGatherExtended;
         f2.features.independentBlend = supported.independentBlend;
+        f2.features.shaderStorageImageExtendedFormats = supported.shaderStorageImageExtendedFormats;
+        if (!supported.shaderStorageImageExtendedFormats || !sup12.timelineSemaphore) m_asyncFamily = -1;
         m_depthClamp = supported.depthClamp == VK_TRUE;
         m_anisotropy = supported.samplerAnisotropy == VK_TRUE;
 
         VkPhysicalDeviceVulkan12Features f12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
         f12.shaderOutputLayer = sup12.shaderOutputLayer;
         f12.hostQueryReset = sup12.hostQueryReset;
+        f12.timelineSemaphore = sup12.timelineSemaphore;
         m_outputLayer = sup12.shaderOutputLayer == VK_TRUE;
         f2.pNext = &f12;
 
@@ -664,14 +675,14 @@ public:
         if (m_hasMemoryBudget) exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
         const float priority = 1.0f;
-        VkDeviceQueueCreateInfo qci{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
-        qci.queueFamilyIndex = m_queueFamily;
-        qci.queueCount = 1;
-        qci.pQueuePriorities = &priority;
+        VkDeviceQueueCreateInfo qci[2] = { { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO }, { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO } };
+        qci[0].queueFamilyIndex = m_queueFamily;
+        qci[1].queueFamilyIndex = static_cast<uint32_t>(std::max(m_asyncFamily, 0));
+        for (VkDeviceQueueCreateInfo& q : qci) { q.queueCount = 1; q.pQueuePriorities = &priority; }
         VkDeviceCreateInfo ci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
         ci.pNext = &f2;
-        ci.queueCreateInfoCount = 1;
-        ci.pQueueCreateInfos = &qci;
+        ci.queueCreateInfoCount = m_asyncFamily >= 0 ? 2 : 1;
+        ci.pQueueCreateInfos = qci;
         ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
         ci.ppEnabledExtensionNames = exts.data();
         const VkResult r = vkCreateDevice(m_physical, &ci, nullptr, &m_device);
@@ -681,6 +692,15 @@ public:
         }
         volkLoadDevice(m_device);
         vkGetDeviceQueue(m_device, m_queueFamily, 0, &m_queue);
+        if (m_asyncFamily >= 0) {
+            vkGetDeviceQueue(m_device, static_cast<uint32_t>(m_asyncFamily), 0, &m_asyncQueue);
+            VkSemaphoreTypeCreateInfo type{ VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkSemaphoreCreateInfo sci{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+            sci.pNext = &type;
+            VK_CHECK(vkCreateSemaphore(m_device, &sci, nullptr, &m_graphicsTimeline));
+            VK_CHECK(vkCreateSemaphore(m_device, &sci, nullptr, &m_asyncTimeline));
+        }
         m_cmdBeginRendering = m_core13 ? vkCmdBeginRendering : vkCmdBeginRenderingKHR;
         m_cmdEndRendering = m_core13 ? vkCmdEndRendering : vkCmdEndRenderingKHR;
         if (!m_cmdBeginRendering || !m_cmdEndRendering) {
@@ -701,6 +721,8 @@ public:
         m_info.maxSamples = (counts & VK_SAMPLE_COUNT_8_BIT) ? 8 : (counts & VK_SAMPLE_COUNT_4_BIT) ? 4 : (counts & VK_SAMPLE_COUNT_2_BIT) ? 2 : 1;
         m_info.maxAnisotropy = m_anisotropy ? m_props.limits.maxSamplerAnisotropy : 1.0f;
         m_info.compute = true;
+        m_info.storageFormats = supported.shaderStorageImageExtendedFormats == VK_TRUE;
+        m_info.asyncCompute = m_asyncFamily >= 0;
         m_info.layerFromVertexShader = m_outputLayer;
         m_info.layerExtension = m_outputLayer ? "GL_ARB_shader_viewport_layer_array" : "";
         m_info.timestampQueries = m_props.limits.timestampComputeAndGraphics == VK_TRUE;
@@ -719,7 +741,7 @@ public:
 
         Debug::Info("RHI/Vulkan") << "Device: " << m_info.renderer << " | " << m_info.version
             << (m_core13 ? " | dynamic rendering (1.3)" : " | VK_KHR_dynamic_rendering")
-            << (m_outputLayer ? " | layer from VS" : "") << (m_debug ? " | debug" : "") << "\n";
+            << (m_outputLayer ? " | layer from VS" : "") << (m_asyncFamily >= 0 ? " | async compute" : "") << (m_debug ? " | debug" : "") << "\n";
         return true;
     }
 
@@ -749,11 +771,10 @@ public:
             pci.queueFamilyIndex = m_queueFamily;
             pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
             VK_CHECK(vkCreateCommandPool(m_device, &pci, nullptr, &f.pool));
-            VkCommandBufferAllocateInfo ai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-            ai.commandPool = f.pool;
-            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-            ai.commandBufferCount = 1;
-            VK_CHECK(vkAllocateCommandBuffers(m_device, &ai, &f.cmd));
+            if (m_asyncFamily >= 0) {
+                pci.queueFamilyIndex = static_cast<uint32_t>(m_asyncFamily);
+                VK_CHECK(vkCreateCommandPool(m_device, &pci, nullptr, &f.asyncPool));
+            }
             VkFenceCreateInfo fci{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
             VK_CHECK(vkCreateFence(m_device, &fci, nullptr, &f.fence));
             VkSemaphoreCreateInfo sci{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
@@ -913,15 +934,154 @@ public:
     // =================================================================================================================
     const DeviceInfo& Info() const override { return m_info; }
 
+    // The slot's next command buffer of a pool, begun.
+    VkCommandBuffer NextCommandBuffer(VkCommandPool pool, std::vector<VkCommandBuffer>& cmds, size_t& used)
+    {
+        if (used >= cmds.size()) {
+            VkCommandBufferAllocateInfo ai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+            ai.commandPool = pool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = 1;
+            VkCommandBuffer c = VK_NULL_HANDLE;
+            VK_CHECK(vkAllocateCommandBuffers(m_device, &ai, &c));
+            cmds.push_back(c);
+        }
+        VkCommandBuffer cmd = cmds[used++];
+        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+        return cmd;
+    }
+    // Nothing of the slot is running any more: its command buffers from the first again.
+    void RestartCommandBuffers(Frame& f)
+    {
+        VK_CHECK(vkResetCommandPool(m_device, f.pool, 0));
+        if (f.asyncPool) VK_CHECK(vkResetCommandPool(m_device, f.asyncPool, 0));
+        f.cmdsUsed = f.asyncCmdsUsed = 0;
+        m_cmd = NextCommandBuffer(f.pool, f.cmds, f.cmdsUsed);
+        m_cmdOpen = true;
+    }
+
+    // ---- Async compute -------------------------------------------------------------------------------------------------
+    // A run of async passes is a BATCH: its own command buffer for the compute queue. Around it the graphics work is cut
+    // in pieces, submitted as they end:
+    //
+    //     graphics   | A: what the batch needs |  B: passes that go on meanwhile  | C: the first use of its results... |
+    //     compute                              |  the batch  |
+    //
+    // Two timeline semaphores order them: the batch waits for A, C waits for the batch. The textures both queues use are
+    // created shared between them, so no ownership changes hands; the waits carry the memory.
+
+    // Submits the open graphics command buffer, with whatever it had to wait for.
+    void SubmitGraphics(VkFence fence, VkSemaphore waitBinary = VK_NULL_HANDLE, VkSemaphore signalBinary = VK_NULL_HANDLE)
+    {
+        VK_CHECK(vkEndCommandBuffer(m_cmd));
+        VkSemaphore waits[2], signals[2];
+        uint64_t waitValues[2] = {}, signalValues[2] = {};
+        VkPipelineStageFlags waitStages[2];
+        uint32_t waitCount = 0, signalCount = 0;
+        if (waitBinary) { waits[waitCount] = waitBinary; waitStages[waitCount++] = VK_PIPELINE_STAGE_TRANSFER_BIT; }
+        if (m_waitForBatch) {
+            waits[waitCount] = m_asyncTimeline;
+            waitValues[waitCount] = m_waitForBatch;
+            waitStages[waitCount++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            m_waitForBatch = 0;
+        }
+        if (signalBinary) signals[signalCount++] = signalBinary;
+        if (m_graphicsTimeline) { signals[signalCount] = m_graphicsTimeline; signalValues[signalCount++] = ++m_graphicsPiece; }
+        VkTimelineSemaphoreSubmitInfo ti{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+        ti.waitSemaphoreValueCount = waitCount;
+        ti.pWaitSemaphoreValues = waitValues;
+        ti.signalSemaphoreValueCount = signalCount;
+        ti.pSignalSemaphoreValues = signalValues;
+        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        if (m_graphicsTimeline) si.pNext = &ti;
+        si.waitSemaphoreCount = waitCount;
+        si.pWaitSemaphores = waits;
+        si.pWaitDstStageMask = waitStages;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &m_cmd;
+        si.signalSemaphoreCount = signalCount;
+        si.pSignalSemaphores = signals;
+        if (fence) VK_CHECK(vkResetFences(m_device, 1, &fence));
+        const VkResult r = vkQueueSubmit(m_queue, 1, &si, fence);
+        if (r != VK_SUCCESS) Debug::Error("RHI/Vulkan") << "vkQueueSubmit failed: " << VkResultName(r) << "\n";
+    }
+    void CutGraphics()
+    {
+        SubmitGraphics(VK_NULL_HANDLE);
+        Frame& f = m_frames[m_frameIndex];
+        m_cmd = NextCommandBuffer(f.pool, f.cmds, f.cmdsUsed);
+    }
+
+    // Sends the open batch, if there is one, to the compute queue.
+    void SubmitBatch()
+    {
+        if (!m_asyncCmd) return;
+        VK_CHECK(vkEndCommandBuffer(m_asyncCmd));
+        VkTimelineSemaphoreSubmitInfo ti{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+        ti.waitSemaphoreValueCount = ti.signalSemaphoreValueCount = 1;
+        ti.pWaitSemaphoreValues = &m_batchAfterPiece;
+        ti.pSignalSemaphoreValues = &m_asyncBatch;
+        const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.pNext = &ti;
+        si.waitSemaphoreCount = si.signalSemaphoreCount = si.commandBufferCount = 1;
+        si.pWaitSemaphores = &m_graphicsTimeline;
+        si.pWaitDstStageMask = &stage;
+        si.pSignalSemaphores = &m_asyncTimeline;
+        si.pCommandBuffers = &m_asyncCmd;
+        const VkResult r = vkQueueSubmit(m_asyncQueue, 1, &si, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) Debug::Error("RHI/Vulkan") << "vkQueueSubmit (compute) failed: " << VkResultName(r) << "\n";
+        m_asyncCmd = VK_NULL_HANDLE;
+    }
+    // What the graphics queue does from here on comes after every batch so far.
+    void JoinAsync()
+    {
+        if (m_joinedBatch == m_asyncBatch) return;
+        SubmitBatch();
+        CutGraphics();
+        m_waitForBatch = m_joinedBatch = m_asyncBatch;
+    }
+    bool WrittenByBatch(const VTexture& t) const { return t.asyncWrite > m_joinedBatch; }
+    bool UsedByBatch(const VTexture& t) const { return std::max(t.asyncWrite, t.asyncRead) > m_joinedBatch; }
+
+    // Leaves m_cmd on the batch's command buffer until EndComputePass.
+    void BeginAsyncPass(const ComputePassDesc& desc)
+    {
+        // Every texture enters the compute queue ready to be sampled: that queue can't wait for a colour output or a depth
+        // test. If one isn't, the batch has to come after a new piece of graphics work that makes it so.
+        bool ready = m_asyncCmd != VK_NULL_HANDLE;
+        auto each = [&](auto&& fn) {
+            for (Texture r : desc.reads) if (VTexture* t = m_textures.Get(r.id)) fn(*t);
+            for (Texture w : desc.writes) if (VTexture* t = m_textures.Get(w.id)) fn(*t);
+        };
+        each([&](VTexture& t) {
+            if (!t.desc.asyncCompute) ReportOnce("Async pass '" + std::string(desc.name) + "' uses " + (t.desc.debugName ? t.desc.debugName : "a texture")
+                + ", which wasn't created with asyncCompute");
+            if (!SampledReady(t)) ready = false;
+        });
+        if (!ready) {
+            SubmitBatch();
+            each([&](VTexture& t) { TransitionAll(t, UsageSampled()); });
+            FlushBarriers();
+            CutGraphics();
+            m_batchAfterPiece = m_graphicsPiece;
+            Frame& f = m_frames[m_frameIndex];
+            m_asyncCmd = NextCommandBuffer(f.asyncPool, f.asyncCmds, f.asyncCmdsUsed);
+            ++m_asyncBatch;
+        }
+        for (Texture r : desc.reads) if (VTexture* t = m_textures.Get(r.id)) t->asyncRead = m_asyncBatch;
+        for (Texture w : desc.writes) if (VTexture* t = m_textures.Get(w.id)) t->asyncWrite = m_asyncBatch;
+        m_graphicsCmd = m_cmd;
+        m_cmd = m_asyncCmd;
+        m_onAsync = true;
+    }
+
     void OpenCommandBuffer()
     {
         Frame& f = m_frames[m_frameIndex];
-        VK_CHECK(vkResetCommandPool(m_device, f.pool, 0));
-        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        VK_CHECK(vkBeginCommandBuffer(f.cmd, &bi));
-        m_cmd = f.cmd;
-        m_cmdOpen = true;
+        RestartCommandBuffers(f);
         f.serial = m_recordSerial;
         // Frames in order: nothing of this command buffer overlaps the previous one's work (a compute pass writing a
         // buffer the last frame's fragments may still read, attachments reused).
@@ -940,21 +1100,9 @@ public:
     void SubmitFrame(bool present, uint32_t imageIndex, bool acquired)
     {
         Frame& f = m_frames[m_frameIndex];
-        VK_CHECK(vkEndCommandBuffer(m_cmd));
-        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &m_cmd;
-        const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        if (present && acquired) {
-            si.waitSemaphoreCount = 1;
-            si.pWaitSemaphores = &f.imageAvailable;
-            si.pWaitDstStageMask = &waitStage;
-            si.signalSemaphoreCount = 1;
-            si.pSignalSemaphores = &m_renderFinished[imageIndex];
-        }
-        VK_CHECK(vkResetFences(m_device, 1, &f.fence));
-        const VkResult r = vkQueueSubmit(m_queue, 1, &si, f.fence);
-        if (r != VK_SUCCESS) Debug::Error("RHI/Vulkan") << "vkQueueSubmit failed: " << VkResultName(r) << "\n";
+        JoinAsync();   // the fence then covers the batches too
+        const bool shown = present && acquired;
+        SubmitGraphics(f.fence, shown ? f.imageAvailable : VK_NULL_HANDLE, shown ? m_renderFinished[imageIndex] : VK_NULL_HANDLE);
         f.submitted = true;
         m_cmdOpen = false;
         ++m_recordSerial;
@@ -1090,23 +1238,14 @@ public:
     {
         CheckNoPass("A synchronous read");
         Frame& f = m_frames[m_frameIndex];
-        VK_CHECK(vkEndCommandBuffer(m_cmd));
-        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &m_cmd;
-        VK_CHECK(vkResetFences(m_device, 1, &f.fence));
-        VK_CHECK(vkQueueSubmit(m_queue, 1, &si, f.fence));
+        JoinAsync();
+        SubmitGraphics(f.fence);
         vkWaitForFences(m_device, 1, &f.fence, VK_TRUE, UINT64_MAX);
         m_completedSerial = std::max(m_completedSerial, m_recordSerial);
         ++m_recordSerial;
         // The timestamps written so far stay where they are (results read when the slot is recycled).
         m_cmdOpen = false;
-        VK_CHECK(vkResetCommandPool(m_device, f.pool, 0));
-        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        VK_CHECK(vkBeginCommandBuffer(f.cmd, &bi));
-        m_cmd = f.cmd;
-        m_cmdOpen = true;
+        RestartCommandBuffers(f);
         f.serial = m_recordSerial;
         f.submitted = false;
         CollectGarbage();
@@ -1158,9 +1297,13 @@ public:
     // discard: the old contents aren't needed. FlushBarriers emits them (outside rendering).
     void Transition(VTexture& t, uint32_t mip0, uint32_t mipCount, uint32_t layer0, uint32_t layerCount, const Usage& u, bool discard = false)
     {
+        // Callers name a 3D texture's slices as layers, but it is a single subresource per mip.
+        if (t.desc.type == TextureType::Tex3D) { layer0 = 0; layerCount = 1; }
         const bool sampled = u.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && !u.write;
         const bool whole = mip0 == 0 && layer0 == 0 && mipCount == t.mips && layerCount == t.layers;
+        if (!m_onAsync && WrittenByBatch(t)) JoinAsync();
         if (sampled && whole && t.allSampled) return;
+        if (!m_onAsync && UsedByBatch(t)) JoinAsync();   // it is about to change under the batch
         t.allSampled = sampled && whole;
 
         auto same = [](const SubState& a, const SubState& b) {
@@ -1222,6 +1365,11 @@ public:
     void FlushBarriers()
     {
         if (m_pendingImageBarriers.empty()) return;
+        if (m_onAsync) {
+            // The stages of the graphics queue mean nothing here, and its work was waited for already.
+            m_pendingSrc &= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            m_pendingDst &= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        }
         vkCmdPipelineBarrier(m_cmd, m_pendingSrc ? m_pendingSrc : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             m_pendingDst ? m_pendingDst : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr,
             static_cast<uint32_t>(m_pendingImageBarriers.size()), m_pendingImageBarriers.data());
@@ -1254,6 +1402,14 @@ public:
     // =================================================================================================================
     // Upload memory
     // =================================================================================================================
+    // Buffers always belong to both queues: unlike an image, sharing one costs nothing.
+    void ShareBuffer(VkBufferCreateInfo& bi, const uint32_t (&families)[2]) const
+    {
+        if (m_asyncFamily < 0) return;
+        bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bi.queueFamilyIndexCount = 2;
+        bi.pQueueFamilyIndices = families;
+    }
     Chunk NewChunk(VkDeviceSize size, VkBufferUsageFlags usage)
     {
         Chunk c;
@@ -1312,6 +1468,8 @@ public:
             bi.size = b.size;
             bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
                      | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            const uint32_t families[2] = { m_queueFamily, static_cast<uint32_t>(std::max(m_asyncFamily, 0)) };
+            ShareBuffer(bi, families);
             VmaAllocationCreateInfo ai{};
             ai.usage = VMA_MEMORY_USAGE_AUTO;
             ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
@@ -1398,6 +1556,13 @@ public:
         }
         if (desc.type == TextureType::Cube || desc.type == TextureType::CubeArray) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        const uint32_t families[2] = { m_queueFamily, static_cast<uint32_t>(std::max(m_asyncFamily, 0)) };
+        if (desc.asyncCompute && m_asyncFamily >= 0) {
+            ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            ci.queueFamilyIndexCount = 2;
+            ci.pQueueFamilyIndices = families;
+        }
+        t.asyncRead = t.asyncWrite = 0;
         VmaAllocationCreateInfo ai{};
         ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         // Big render targets get their own allocation (drivers like that for compression; and they are freed whole).
@@ -1744,6 +1909,8 @@ public:
         // Every usage: they cost nothing on the GPUs this runs on, and RHI usage is only a hint.
         bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
                  | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        const uint32_t families[2] = { m_queueFamily, static_cast<uint32_t>(std::max(m_asyncFamily, 0)) };
+        ShareBuffer(bi, families);
         VmaAllocationCreateInfo ai{};
         ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         const VkResult r = vmaCreateBuffer(m_allocator, &bi, &ai, &b.buffer, &b.alloc, nullptr);
@@ -1806,7 +1973,9 @@ public:
         const uint64_t key = (static_cast<uint64_t>(mip) << 32) | 0xFFFFFFFEull;
         auto it = t.views.find(key);
         if (it != t.views.end()) return it->second;
-        VkImageView v = MakeView(t, t.layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, mip, 1, 0, t.layers,
+        const VkImageViewType type = t.desc.type == TextureType::Tex3D ? VK_IMAGE_VIEW_TYPE_3D
+            : t.layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        VkImageView v = MakeView(t, type, mip, 1, 0, t.layers,
             VK_IMAGE_ASPECT_COLOR_BIT);
         t.views[key] = v;
         return v;
@@ -2409,9 +2578,20 @@ public:
         m_constantsDirty = true;
     }
 
+    // Joins before the pass begins if it uses something of a batch still running.
+    void JoinForPass(const std::vector<Texture>& textures, bool written = false)
+    {
+        for (Texture x : textures)
+            if (const VTexture* t = m_textures.Get(x.id); t && (written ? UsedByBatch(*t) : WrittenByBatch(*t))) { JoinAsync(); return; }
+    }
+
     void BeginRenderPass(const RenderPassDesc& desc) override
     {
         CheckNoPass("BeginRenderPass");
+        SubmitBatch();   // off it goes, while this pass is recorded
+        JoinForPass(desc.reads);
+        for (const ColorTarget& c : desc.colors) JoinForPass({ c.texture, c.resolve }, true);
+        JoinForPass({ desc.depth.texture, desc.depth.resolve }, true);
         m_pass = desc;
         m_passKind = PassKind::Render;
         BeginLabel(desc.name);
@@ -2448,6 +2628,13 @@ public:
         m_pass.name = desc.name;
         m_compute = desc;
         m_passKind = PassKind::Compute;
+        if (desc.async && m_asyncFamily >= 0) {
+            BeginAsyncPass(desc);
+        } else {
+            SubmitBatch();
+            JoinForPass(desc.reads);
+            JoinForPass(desc.writes, true);
+        }
         BeginLabel(desc.name);
         for (Texture r : desc.reads)
             if (VTexture* t = m_textures.Get(r.id)) TransitionAll(*t, UsageSampled());
@@ -2456,7 +2643,9 @@ public:
         FlushBarriers();
         if (!desc.bufferWrites.empty()) {
             // Whoever read these buffers before is done.
-            vkCmdPipelineBarrier(m_cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            if (m_onAsync) ReportOnce(std::string("Async pass '") + desc.name + "' writes buffers");
+            vkCmdPipelineBarrier(m_cmd, m_onAsync ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
         }
         ResetPassState();
@@ -2467,7 +2656,7 @@ public:
         for (Texture w : m_compute.writes)
             if (VTexture* t = m_textures.Get(w.id)) TransitionAll(*t, UsageSampled());
         FlushBarriers();
-        if (!m_compute.bufferWrites.empty()) {
+        if (!m_compute.bufferWrites.empty() && !m_onAsync) {
             VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT
@@ -2478,6 +2667,7 @@ public:
         }
         EndLabel();
         m_passKind = PassKind::None;
+        if (m_onAsync) { m_cmd = m_graphicsCmd; m_onAsync = false; }
     }
 
     // =================================================================================================================
@@ -2510,7 +2700,13 @@ public:
     void EnsureReadable(uint32_t id)
     {
         VTexture* t = m_textures.Get(id);
-        if (!t || SampledReady(*t)) return;
+        if (!t) return;
+        if (!m_onAsync && WrittenByBatch(*t)) {   // too late to wait: the pass is open
+            ReportOnce("Pass '" + std::string(m_pass.name) + "' samples " + (t->desc.debugName ? t->desc.debugName : "a texture")
+                + ", written by an async pass, without declaring it in reads");
+            return;
+        }
+        if (SampledReady(*t)) return;
         const std::string name = t->desc.debugName ? t->desc.debugName : "texture";
         for (const ColorTarget& c : m_pass.colors)
             if (c.texture.id == id) { ReportOnce("Pass '" + std::string(m_pass.name) + "' samples its own target " + name); return; }
@@ -2764,6 +2960,7 @@ private:
         }
         if (m_cmdOpen) {
             CheckNoPass("Shutdown");
+            SubmitBatch();
             vkEndCommandBuffer(m_cmd);
             m_cmdOpen = false;
         }
@@ -2790,7 +2987,10 @@ private:
             vkDestroySemaphore(m_device, f.imageAvailable, nullptr);
             vkDestroyFence(m_device, f.fence, nullptr);
             vkDestroyCommandPool(m_device, f.pool, nullptr);
+            if (f.asyncPool) vkDestroyCommandPool(m_device, f.asyncPool, nullptr);
         }
+        if (m_graphicsTimeline) vkDestroySemaphore(m_device, m_graphicsTimeline, nullptr);
+        if (m_asyncTimeline) vkDestroySemaphore(m_device, m_asyncTimeline, nullptr);
         DestroySwapchainObjects();
         if (m_pipelineCache) vkDestroyPipelineCache(m_device, m_pipelineCache, nullptr);
         vmaDestroyAllocator(m_allocator);
@@ -2839,6 +3039,19 @@ private:
     VkCommandBuffer m_cmd = VK_NULL_HANDLE;
     bool m_cmdOpen = false;
     uint64_t m_recordSerial = 1, m_completedSerial = 0;
+
+    // Async compute. -1: no queue for it.
+    int             m_asyncFamily = -1;
+    VkQueue         m_asyncQueue = VK_NULL_HANDLE;
+    VkSemaphore     m_graphicsTimeline = VK_NULL_HANDLE, m_asyncTimeline = VK_NULL_HANDLE;
+    uint64_t        m_graphicsPiece = 0;       // last graphics piece submitted (the value it signals)
+    uint64_t        m_asyncBatch = 0;          // last batch begun (idem)
+    uint64_t        m_joinedBatch = 0;         // last one the graphics work being recorded comes after
+    uint64_t        m_batchAfterPiece = 0;     // what the open batch waits for
+    uint64_t        m_waitForBatch = 0;        // what the open graphics piece waits for; 0 = nothing
+    VkCommandBuffer m_asyncCmd = VK_NULL_HANDLE;      // the open batch
+    VkCommandBuffer m_graphicsCmd = VK_NULL_HANDLE;   // m_cmd's own, while an async pass has it
+    bool            m_onAsync = false;
     std::vector<Garbage> m_garbage;
 
     Table<VTexture> m_textures;

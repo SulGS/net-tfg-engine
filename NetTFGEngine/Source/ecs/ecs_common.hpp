@@ -161,6 +161,7 @@ struct DirectionalLightComponent : public IComponent {
     float     intensity = 1.0f;   // lux (scene-scale)
     float     angularRadius = 0.015f; // radians the light's disc spans: shadows soften by this x the occluder distance
     bool      castShadows = true;
+    float     contactShadowLength = 0.5f;   // reach of the contact shadows (ContactShadows.hpp), world units; 0 = none
 };
 
 // Sky cube map that RenderSystem turns into the global environment map (image-based lighting: ambient light and
@@ -225,6 +226,71 @@ struct ReflectionProbeComponent : public IComponent {
     bool      recapture = false;         // set to force a new capture next frame (cleared by RenderSystem)
 };
 
+
+// How the camera and the film treat the scene's image (Render pipeline/Passes/Tonemapper.hpp): part of the look of a
+// level, unlike RenderSettings, which is the player's. The first one found applies; without any, or with these
+// defaults, the image is left alone. May change every frame.
+struct PostProcessComponent : public IComponent {
+    // Exposure, in stops (+1 = twice as bright), over the setting. With autoExposure the scene's average brightness is
+    // brought to middle grey, moving at most from minEV to maxEV stops, at these speeds (per second).
+    float exposureCompensation = 0.0f;
+    bool  autoExposure = false;
+    float autoExposureMinEV = -2.0f, autoExposureMaxEV = 2.0f;
+    float autoExposureBrightenSpeed = 1.5f, autoExposureDarkenSpeed = 3.0f;
+
+    // Grading. 1 = unchanged.
+    glm::vec3 tint = glm::vec3(1.0f);
+    float saturation = 1.0f;
+    float contrast = 1.0f;
+    // Colour lookup table: an image asset (listed in the scene's .ntfg) with N slices of N x N side by side, e.g. 1024x32,
+    // red growing to the right, green downwards, blue from slice to slice. Grade a screenshot with the neutral strip
+    // pasted on it in any image editor and export the strip.
+    std::string lut;
+    float lutStrength = 1.0f;
+
+    // Lens and film, 0 = off .. 1 = strong.
+    float vignette = 0.0f;              // darkening of the corners...
+    float vignetteRadius = 0.5f;        // ...from this far out (0 = the centre, 1 = the corner)
+    float chromaticAberration = 0.0f;
+    float grain = 0.0f;
+};
+
+// An image projected onto the opaque surfaces inside a box: burns, marks, signs, puddles... (Render pipeline/Passes/
+// DecalPass.hpp). The box is the Transform's: a cube of side 1 times its scale, the image over its X (right) and Y (up),
+// seen from its +Z side. Keep Z thin: whatever passes through the box gets painted, moving objects too. Materials with the
+// default shader take it; others by mixing engine/decals.glsl in. May change every frame.
+struct DecalComponent : public IComponent {
+    bool        enabled = true;
+    std::string colorMap;                            // image asset (listed in the scene's .ntfg), alpha = opacity; none: a soft round stain
+    std::string normalMap;                           // tangent-space, OpenGL style (green up); none: the surface's normal stays
+    glm::vec4   color = glm::vec4(1.0f);             // times the image, linear; a = opacity
+    glm::vec3   emissive = glm::vec3(0.0f);          // light it gives off, times its colour (up to 64)
+    float       normalStrength = 1.0f;
+    float       roughness = 0.8f, metallic = 0.0f;
+    float       materialOpacity = 1.0f;              // how much of those two replaces the surface's, over the opacity
+    float       angleFade = 0.2f;                    // not on surfaces turned further than this from +Z (cosine)
+    int         order = 0;                           // higher = on top
+};
+
+// Fog that scatters the scene's lights: shafts of sun between occluders, halos around lamps, mist over the ground
+// (Render pipeline/Passes/VolumetricFog.hpp). The first one found applies. May change every frame.
+struct VolumetricFogComponent : public IComponent {
+    // Share of light lost per world unit at baseHeight: 0.01 hides about two thirds of what is 100 units away.
+    float     density = 0.01f;
+    // It thins out upwards from baseHeight (distance along upAxis), to a third every heightFalloff units; 0 = the same
+    // everywhere.
+    glm::vec3 upAxis = glm::vec3(0.0f, 1.0f, 0.0f);
+    float     baseHeight = 0.0f;
+    float     heightFalloff = 0.0f;
+    glm::vec3 albedo = glm::vec3(1.0f);      // colour of the fog itself: the light it scatters is multiplied by it
+    // Where the light goes: 0 = everywhere alike, towards 1 = onwards (a glow when looking at the source), < 0 = back.
+    float     anisotropy = 0.3f;
+    glm::vec3 ambient = glm::vec3(0.0f);     // light from no source in particular...
+    float     skyAmbient = 1.0f;             // ...plus this much of the sky's average (EnvironmentSkyComponent)
+    float     directionalLightScale = 1.0f;  // how strongly it picks up each kind of light
+    float     pointLightScale = 1.0f;
+    float     maxDistance = 200.0f;          // the grid's reach from the camera; further away there is no more fog
+};
 
 class Camera : public IComponent {
 public:
@@ -308,6 +374,12 @@ public:
         viewMatrix = view;
     }
 
+    // The next frame is a different shot, not this one a moment later (a jump to another place or target): effects that
+    // reuse the previous frame (temporal anti-aliasing, motion blur...) start over instead of mixing the two.
+    void cut() { cutPending = true; }
+    // RenderSystem, once per frame.
+    bool consumeCut() { const bool c = cutPending; cutPending = false; return c; }
+
     void markViewDirty() {
         viewDirty = true;
     }
@@ -376,6 +448,7 @@ private:
 
     bool projectionDirty;
     bool viewDirty;
+    bool cutPending = false;
 
     float shakeTrauma = 0.0f;
     float shakeTime = 0.0f;

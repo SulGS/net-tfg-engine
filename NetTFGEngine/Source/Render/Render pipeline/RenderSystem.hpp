@@ -15,6 +15,21 @@
 #include "InstancedVariant.hpp"
 #include "GpuPassTimer.hpp"
 #include "PassUniforms.hpp"
+#include "Passes/PassUtils.hpp"
+#include "Passes/VelocityPass.hpp"
+#include "Passes/TemporalAA.hpp"
+#include "Passes/BloomPass.hpp"
+#include "Passes/AutoExposure.hpp"
+#include "Passes/Tonemapper.hpp"
+#include "Passes/MotionBlur.hpp"
+#include "Passes/SceneScaler.hpp"
+#include "Passes/VolumetricFog.hpp"
+#include "Passes/AmbientOcclusion.hpp"
+#include "Passes/ContactShadows.hpp"
+#include "Passes/HiZPyramid.hpp"
+#include "Passes/OcclusionCuller.hpp"
+#include "Passes/ScreenSpaceGI.hpp"
+#include "Passes/DecalPass.hpp"
 #include "Render/RenderLayouts.hpp"
 #include <glm/gtc/type_ptr.hpp>
 #include <vector>
@@ -99,7 +114,11 @@ struct ViewFrustum {
 using MeshQuery = decltype(
     std::declval<EntityManager>().CreateQuery<MeshComponent, Transform>());
 
-// Per-frame pipeline: [EnvironmentPass, only when the sky/probes changed or captures are pending] → [GBufferPass → LinearDepthPass, only if SSAO or SSR is on] → SSAOPass → CollectLightsPass → ShadowPass → DirShadowPass → ShadingPass → AdditivePass → SSRPass → particles → MotionBlurPass → BloomPass → TonemapPass → FXAAPass [→ CopyPass (nearest), FSRPass or NISPass, per the upscale mode].
+// Per-frame pipeline (Update has the order): CollectLightsPass → [EnvironmentPass, only when the sky/probes changed or
+// captures are pending] → [GBufferPass → VelocityPass → LinearDepthPass, when an effect needs them, with DecalPass and HiZPyramid] → AmbientOcclusion →
+// ShadowPass → DirShadowPass → LightCullPass → ShadingPass → [ScreenSpaceGI] → [VolumetricFog] → AdditivePass → SSRPass → TransparentPass → particles →
+// [TemporalAA] → HandOverScene → [MotionBlur] → [BloomPass] → [AutoExposure] → Tonemapper → FXAAPass [→ CopyPass (nearest), FSRPass or NISPass, per the
+// upscale mode]. The passes that draw the scene's meshes live here; self-contained effects are modules in Passes/.
 class RenderSystem : public ISystem {
 public:
 
@@ -134,7 +153,7 @@ public:
     // The stamp the dumps are named with (local time, to the second).
     static std::string DumpTimestamp();
     // Reflection probes all captured at the current settings, their SH read back, no reinit pending: a frame
-    // rendered now looks like the settled one (debug F7 waits for this before each capture). Takes a frame or more after
+    // rendered now looks like the settled one (debug F7 and F8 wait for this before each capture). Takes a frame or more after
     // a reinit for the environment pass to see the probes again, so callers also wait a few frames.
     bool IsEnvironmentSettled() const;
 
@@ -144,6 +163,8 @@ public:
     int GetScreenHeight() const { return m_screenH; }
     int GetOutputWidth() const { return m_outputW; }
     int GetOutputHeight() const { return m_outputH; }
+    // Meshes occlusion culling left out of the last frame.
+    int GetOccludedCount() const { return m_occludedCount; }
 
 private:
     int MAX_LIGHTS = 512;
@@ -222,11 +243,6 @@ private:
     rhi::Texture m_ssrLinearDepthTex;
     rhi::Texture SSRLinearDepthTex() const { return m_ssrLinearDepthTex ? m_ssrLinearDepthTex : m_linearDepthTex; }
 
-    // SSAO: raw AO (noisy, 4x4 rotation pattern) then a depth-aware 4x4 blur that the shading pass samples (bilinear
-    // upscale). When SSAO is off the blurred target is cleared to 1.0, so materials never branch on it.
-    rhi::Texture m_ssaoTex;
-    rhi::Texture m_ssaoBlurTex;
-    std::vector<glm::vec3> m_ssaoKernel;
 
     // SSR: reduced-res mipmapped copy of the HDR scene (rougher surfaces read blurrier mips), reduced-res trace result
     // (premultiplied colour + replace alpha), then a depth-aware upscale composite into the HDR scene.
@@ -234,19 +250,48 @@ private:
     int    m_ssrSceneMips = 1;
     rhi::Texture m_ssrTraceTex;
 
-    // Motion blur (McGuire-style reconstruction): full-res velocity (camera + object, as a blur radius in pixels,
-    // clamped to one tile), per-tile max, 3x3 neighbour max of that, then a gather pass reading a copy of the HDR scene.
-    int    m_mbTile = 16;              // tile size in pixels = max blur radius
-    int    m_mbTilesW = 1, m_mbTilesH = 1;
-    rhi::Texture m_mbVelocityTex;
-    rhi::Texture m_mbTileMaxTex;
-    rhi::Texture m_mbNeighborMaxTex;
-    rhi::Texture m_mbSourceTex;
-
-    // Previous frame's transforms for velocities: camera view-projection, and each mesh entity's model matrix
-    // (rebuilt every GBufferPass, so destroyed entities drop out).
+    // The frame being rendered, for the modules of Passes/ (and the passes here as they move there).
+    FrameContext m_ctx;
+    VelocityPass m_velocityPass;
+    TemporalAA   m_taa;
+    MotionBlur   m_motionBlur;
+    SceneScaler  m_sceneScaler;
+    BloomPass    m_bloom;
+    AutoExposure m_autoExposure;
+    Tonemapper   m_tonemapper;
+    AmbientOcclusion    m_ao;
+    ContactShadows      m_contactShadows;
+    TemporalAccumulator m_ssrAccumulator;
+    HiZPyramid          m_hiZ;
+    OcclusionCuller     m_occlusion;
+    bool                m_occlusionOn = false;   // this frame: the GBuffer and the shading leave out the same meshes
+    int                 m_occludedCount = 0;     // meshes left out of this frame
+    ScreenSpaceGI       m_ssgi;
+    DecalPass           m_decals;
+    void ScreenSpaceGIPass();
+    float        m_contactShadowLength = 0.0f;   // the directional light's (CollectLightsPass)
+    bool         m_hideAO = false;               // stage dump: shade as if there were no AO
+    VolumetricFog m_fog;
+    // The scene's fog for this frame, laid over what is drawn so far; what comes after looks it up (engine/fog.glsl).
+    void FogPass(EntityManager& em);
+    // The line between the two resolutions, right after temporal anti-aliasing: everything before it works at the render
+    // resolution, everything after it at the size of m_ctx.color as this leaves it. That is still the render resolution
+    // unless something takes the scene to the output's here: now only RenderSettings::getPostAtOutputResolution, and the
+    // place for a temporal upscaler (which would also take TemporalAA's, with the same inputs from m_ctx). The final scale
+    // (FSR 1, NIS...) then finds an image that is already the window's size.
+    void HandOverScene();
+    glm::ivec2 m_postSize{ 1 };   // of m_ctx.color since then
+    uint64_t     m_frame = 0;
+    int          m_msaaRequested = 1;   // the setting m_msaaSamples came from
+    bool         m_asyncRequested = false;   // the setting the targets were made for (rhi::TextureDesc::asyncCompute)
+    bool         AsyncTargets() const { return m_asyncRequested && rhi::D().Info().asyncCompute; }
+    // Last frame's camera (no jitter), and whether this one continues it (not after a resize or a frame without camera).
     glm::mat4 m_prevViewProjection{ 1.0f };
     bool      m_hasPrevViewProjection = false;
+    void BeginFrameContext(Camera& camera, const glm::mat4& view, const glm::vec3& cameraPos, float deltaTime);
+
+    // Previous frame's model matrix of each mesh entity, for velocities (rebuilt every GBufferPass, so destroyed
+    // entities drop out).
     std::unordered_map<Entity, glm::mat4> m_prevModels;
     std::unordered_map<Entity, glm::mat4> m_currModels;
 
@@ -268,7 +313,7 @@ private:
     void DumpFinalFrame() const;
 
     // Per-stage dump of the frame being rendered: folder for this frame (empty = not dumping) and next stage number.
-    // HDRBloom: tex (HDR scene) + m_bloomPingTex * bloom strength, the sum the tonemap shader makes and never stores.
+    // HDRBloom: tex (HDR scene) + m_bloom's result * bloom strength, the sum the tonemap shader makes and never stores.
     enum class StageImage { HDR, HDRBloom, LDR, Window, Grey, Normals, Depth };
     std::string m_stageDumpDir;
     int         m_stageDumpIndex = 0;
@@ -276,12 +321,7 @@ private:
     // Saves tex (w x h, read as `kind`) as stage_NN_<name>.png when a stage dump is active. Between passes. Window reads
     // the back buffer.
     void DumpStage(const char* name, StageImage kind, rhi::Texture tex = {}, int w = 0, int h = 0);
-    // Bloom resources
-    rhi::Texture m_bloomThreshTex;
-    rhi::Texture m_bloomPingTex;
-    rhi::Texture m_bloomPongTex;
-
-    // LDR image
+    // LDR image, m_postSize
     rhi::Texture m_ldrTex;
 
     // 1x1 white R8, bound as the AO texture while SSAO's targets aren't allocated (AO = 1 everywhere).
@@ -351,20 +391,12 @@ private:
     rhi::Pipeline m_gbufferPipe;
     rhi::Pipeline m_gbufferPipeInstanced;     // model per instance, for meshes that did not move this frame
     rhi::Pipeline m_gbufferPipeMasked;        // with the alpha test, for meshes with a glTF MASK submesh
-    rhi::Pipeline m_tonemapPipe;
-    rhi::Pipeline m_bloomThreshPipe;
-    rhi::Pipeline m_bloomKawasePipe;
     rhi::Pipeline m_fxaaPipe;
-    rhi::Pipeline m_ssaoPipe;
-    rhi::Pipeline m_ssaoBlurPipe;
     rhi::Pipeline m_ssrPipe;
+    rhi::Pipeline m_ssrHiZPipe[3];       // over the Hi-Z pyramid, for SSR scale 1 << i
     rhi::Pipeline m_ssrCopyPipe;
     rhi::Pipeline m_ssrCompositePipe;
     rhi::Pipeline m_linearDepthPipe;
-    rhi::Pipeline m_mbVelocityPipe;
-    rhi::Pipeline m_mbTileMaxPipe;
-    rhi::Pipeline m_mbNeighborMaxPipe;
-    rhi::Pipeline m_mbGatherPipe;
     rhi::Pipeline m_fsrEasuPipe;
     rhi::Pipeline m_fsrRcasPipe;
     rhi::Pipeline m_nisPipe;             // compute
@@ -391,12 +423,9 @@ private:
     void InitGBufferTargets();
     void InitMSAATargets();
     void InitHDRTargets();
-    void InitBloom();
-    void DeleteBloom();
-    void InitLDRTarget();
     void InitScreenSpace(); // reduced-res linear depth + SSAO + SSR targets (at the settings' scales), motion blur
     void DeleteScreenSpace();
-    // Bloom and screen-space (SSAO / SSR / motion blur) targets exist only while one of their effects is enabled:
+    // Screen-space (SSAO / SSR / motion blur) targets exist only while one of their effects is enabled:
     // allocated when it is switched on, freed when switched off. Disabled, they were ~50 MB of VRAM per world at
     // 1366x768 for nothing, twice over while two worlds coexist during a scene switch.
     void EnsureEffectTargets();
@@ -426,18 +455,7 @@ private:
     void FullscreenPass(const char* name, rhi::Texture target, rhi::Pipeline pipe, const std::vector<rhi::BindEntry>& inputs,
         const T& constants, rhi::LoadOp load = rhi::LoadOp::DontCare, int mip = 0, int layer = 0)
     {
-        rhi::RenderPassDesc pass;
-        pass.name = name;
-        rhi::ColorTarget color;
-        color.texture = target;
-        color.load = load;
-        color.mip = mip;
-        color.layer = layer;
-        pass.colors = { color };
-        for (const rhi::BindEntry& e : inputs) if (e.texture) pass.reads.push_back(e.texture);
-        rhi::D().BeginRenderPass(pass);
-        DrawFullscreen(pipe, inputs, &constants, sizeof(T));
-        rhi::D().EndRenderPass();
+        PassUtils::Fullscreen(m_quadVBO, name, target, pipe, inputs, constants, load, mip, layer);
     }
     // A pass over the finished scene: HDR colour and depth as they are.
     rhi::RenderPassDesc ScenePass(const char* name) const;
@@ -445,12 +463,9 @@ private:
     void CompileGBufferShader();
     void CompileShadowShader();
     void CompileDirShadowShader();
-    void CompileTonemapShader();
-    void CompileBloomShaders();
     void CompileFXAAShader();
-    void CompileSSAOShaders(); // also the linear depth shader both effects share
+    void CompileLinearDepthShader();
     void CompileSSRShader();
-    void CompileMotionBlurShaders();
     void CompileFSRShaders();
     void CompileNISShader();   // also the coefficient textures and the sampler it uses
     void DeleteNIS();
@@ -520,11 +535,8 @@ private:
         const glm::mat4& view, const glm::mat4& projection);
     // View-space Z of every scale-th pixel into `target`.
     void LinearDepthPass(const glm::mat4& projection, rhi::Texture target, int scale);
-    void SSAOPass(const glm::mat4& projection);
-    // Fills the blurred AO target with 1.0 (no occlusion), what the shading pass reads when SSAO is off.
-    void ClearSSAO();
+    void AmbientOcclusionPass();
     void SSRPass(const glm::mat4& projection);
-    void MotionBlurPass(const glm::mat4& viewProjection, float deltaTime);
     void CollectLightsPass(EntityManager& em, const glm::vec3& cameraPos);
     // Forward+: per-tile light lists for this frame's main view (after GBufferPass, which gives the depth bounds).
     void LightCullPass(const glm::mat4& view, const glm::mat4& projection);
@@ -539,15 +551,14 @@ private:
     void ShadingPass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
         const glm::mat4& view, const glm::mat4& projection,
         const glm::vec3& cameraPos);
-    void AdditivePass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
+    // These two: true if they drew anything.
+    bool AdditivePass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
         const glm::mat4& view, const glm::mat4& projection,
         const glm::vec3& cameraPos);
     // Alpha-blended (glTF BLEND) submeshes over the shaded scene, farthest mesh first, lit like the opaque ones.
-    void TransparentPass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
+    bool TransparentPass(EntityManager::Query<MeshComponent, Transform>& meshQuery,
         const glm::mat4& view, const glm::mat4& projection,
         const glm::vec3& cameraPos);
-    void BloomPass();
-    void TonemapPass();
     // Final pass to the window in Bilinear mode. Draws to `target` at its size (render resolution for the Nearest/FSR
     // pre-scale target, output otherwise).
     void FXAAPass(rhi::Texture target);

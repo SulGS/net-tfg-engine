@@ -19,6 +19,9 @@ namespace RenderLayouts
     inline constexpr int kTexSSAO = 10;            // sampler2D
     inline constexpr int kTexEnvPrefiltered = 11;  // samplerCubeArray
     inline constexpr int kTexEnvBrdfLut = 12;      // sampler2D
+    inline constexpr int kTexFog = 13;             // sampler3D
+    inline constexpr int kTexContactShadow = 14;   // sampler2D, full resolution
+    inline constexpr int kTexDecals = 15;          // sampler2DArray, full resolution (DecalPass.hpp)
     // Set 1, the surface group
     inline constexpr int kTexAlbedo = 0, kTexNormal = 1, kTexMetalRough = 2, kTexOcclusion = 3, kTexEmissive = 4;
     inline constexpr int kUboFactors = 5;

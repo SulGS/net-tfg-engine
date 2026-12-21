@@ -140,112 +140,6 @@ void RenderSystem::CompileDirShadowShader()
     m_dirShadowPipeMasked = BuildMesh("dirShadowMasked", vertMasked, fragMasked, state, targets, false);
 }
 
-void RenderSystem::CompileTonemapShader()
-{
-    const char* frag = R"GLSL(
-        #version 450
-        layout(location = 0) in vec2 vUV;
-        layout(location = 0) out vec4 FragColor;
-
-        layout(set = 1, binding = 0) uniform sampler2D uHDRBuffer;
-        layout(set = 1, binding = 1) uniform sampler2D uBloomTex;
-        layout(set = 2, binding = 0, std140) uniform Pass {
-            float uBloomStrength;
-            float uExposure;
-            float uGamma;
-            float uA;
-            float uB;
-            float uC;
-            float uD;
-            float uE;
-            float uF;
-            float uW;
-            bool uBloomEnabled;
-            bool uFilmicEnabled;
-        };
-
-
-        vec3 FilmicCurve(vec3 x)
-        {
-            return ((x * (uA * x + uC * uB) + uD * uE)
-                  / (x * (uA * x + uB)       + uD * uF))
-                 - uE / uF;
-        }
-
-        void main()
-        {
-            vec3 hdrColor = texture(uHDRBuffer, vUV).rgb;
-
-            if (uBloomEnabled)
-                hdrColor += texture(uBloomTex, vUV).rgb * uBloomStrength;
-
-            // inf (half-float overflow somewhere upstream) makes both curves inf/inf = NaN, i.e. a black pixel;
-            // clamping keeps it white. A real NaN can't be recovered: made 0 explicitly rather than left to
-            // clamp(NaN), which is undefined.
-            hdrColor = any(isnan(hdrColor)) ? vec3(0.0) : min(hdrColor, vec3(60000.0));
-
-            hdrColor *= uExposure;
-
-            vec3 mapped;
-            if (uFilmicEnabled) {
-                vec3 whiteScale = vec3(1.0) / FilmicCurve(vec3(uW));
-                mapped = FilmicCurve(hdrColor) * whiteScale;
-            } else {
-                mapped = hdrColor / (hdrColor + vec3(1.0));
-            }
-
-            mapped = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / uGamma));
-            FragColor = vec4(mapped, 1.0);
-        }
-    )GLSL";
-
-    m_tonemapPipe = BuildFullscreen("tonemap", frag, rhi::Format::RGBA8);
-}
-
-void RenderSystem::CompileBloomShaders()
-{
-    const char* threshFrag = R"GLSL(
-        #version 450
-        layout(location = 0) in vec2 vUV;
-        layout(location = 0) out vec4 FragColor;
-        layout(set = 1, binding = 0) uniform sampler2D uHDRBuffer;
-        layout(set = 2, binding = 0, std140) uniform Pass {
-            float uThreshold;
-        };
-        void main()
-        {
-            vec3 color = texture(uHDRBuffer, vUV).rgb;
-            float brightness = dot(color, vec3(0.2126, 0.7152, 0.0722));
-            FragColor = vec4((brightness > uThreshold) ? color : vec3(0.0), 1.0);
-        }
-    )GLSL";
-
-    m_bloomThreshPipe = BuildFullscreen("bloomThresh", threshFrag, rhi::Format::RGBA16F);
-
-    const char* kawaseFrag = R"GLSL(
-        #version 450
-        layout(location = 0) in vec2 vUV;
-        layout(location = 0) out vec4 FragColor;
-        layout(set = 1, binding = 0) uniform sampler2D uTex;
-        layout(set = 2, binding = 0, std140) uniform Pass {
-            vec2 uTexelSize;
-            int uIteration;
-        };
-        void main()
-        {
-            float offset = float(uIteration) + 0.5;
-            vec3 sum = vec3(0.0);
-            sum += texture(uTex, vUV + vec2(-offset, -offset) * uTexelSize).rgb;
-            sum += texture(uTex, vUV + vec2( offset, -offset) * uTexelSize).rgb;
-            sum += texture(uTex, vUV + vec2(-offset,  offset) * uTexelSize).rgb;
-            sum += texture(uTex, vUV + vec2( offset,  offset) * uTexelSize).rgb;
-            FragColor = vec4(sum * 0.25, 1.0);
-        }
-    )GLSL";
-
-    m_bloomKawasePipe = BuildFullscreen("bloomKawase", kawaseFrag, rhi::Format::RGBA16F);
-}
-
 void RenderSystem::CompileFXAAShader()
 {
     const char* frag = R"GLSL(
@@ -311,9 +205,7 @@ void RenderSystem::CompileFXAAShader()
 // Screen-space effects run at a reduced resolution (uScale = 1, 2 or 4): reduced pixel p reads full pixel uScale*p of
 // the GBuffer. The linear depth pass
 // stores that pixel's view-space Z so SSAO/SSR samples are a single R32F fetch instead of fetch + inverse projection.
-// SSAO (hemisphere kernel oriented by the GBuffer's view-space normal) + a depth-aware 4x4 blur, plus the linear
-// depth pass both SSAO and SSR read.
-void RenderSystem::CompileSSAOShaders()
+void RenderSystem::CompileLinearDepthShader()
 {
     const char* linearDepthFrag = R"GLSL(
         #version 450
@@ -338,121 +230,7 @@ void RenderSystem::CompileSSAOShaders()
         }
     )GLSL";
 
-    const char* ssaoFrag = R"GLSL(
-        #version 450
-        layout(location = 0) out float FragAO;
-
-        layout(set = 1, binding = 0) uniform sampler2D uDepthTex;        // full-res GBuffer depth (centre position only)
-        layout(set = 1, binding = 1) uniform sampler2D uNormalTex;       // full-res, xyz = view-space normal
-        layout(set = 1, binding = 2) uniform sampler2D uLinearDepthTex;  // view-space Z at the SSAO resolution
-        layout(set = 2, binding = 0, std140) uniform Pass {
-            mat4 uProjection;
-            mat4 uInvProjection;
-            vec4 uKernel[64];   // tangent-space offsets in view units (length already scaled by the radius)
-            int uScale;   // SSAO resolution divisor
-            int uKernelSize;
-            float uRadius;
-            float uBias;
-            float uIntensity;
-        };
-
-        // 4x4 Bayer order: neighbouring pixels get well-spread rotations, and the blur averages exactly one tile.
-        const float kBayer[16] = float[](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0,
-                                         3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
-
-        void main()
-        {
-            ivec2 hp   = ivec2(gl_FragCoord.xy);
-            ivec2 halfSize = textureSize(uLinearDepthTex, 0);
-            ivec2 full = textureSize(uDepthTex, 0);
-            ivec2 fp   = min(hp * uScale, full - 1);
-
-            if (texelFetch(uLinearDepthTex, hp, 0).r < -1e5) { FragAO = 1.0; return; } // background
-
-            // Centre position: the one inverse-projection of the pass.
-            vec2 uv0 = (vec2(fp) + 0.5) / vec2(full);
-            vec4 p   = uInvProjection * vec4(uv0 * 2.0 - 1.0, texelFetch(uDepthTex, fp, 0).r, 1.0);
-            vec3 P   = p.xyz / p.w;
-            vec3 N   = normalize(texelFetch(uNormalTex, fp, 0).xyz);
-
-            ivec2 tile  = hp & 3;
-            float angle = 6.2831853 * (kBayer[tile.y * 4 + tile.x] + 0.5) / 16.0;
-            vec3  rv    = vec3(cos(angle), sin(angle), 0.0);
-
-            vec3 T = rv - N * dot(rv, N);
-            if (dot(T, T) < 1e-4) T = cross(N, vec3(0.0, 0.0, 1.0)); // N lies along rv
-            T = normalize(T);
-            mat3 TBN = mat3(T, cross(N, T), N);
-
-            // Sample i is P + TBN * k. Its projection is linear in k, so one mat3 for the whole pixel replaces a TBN and
-            // a projection multiply per sample. Rows: x and y in texels of the depth texture (before the divide), w.
-            vec2 halfRes = 0.5 * vec2(halfSize);
-            vec4 clipP   = uProjection * vec4(P, 1.0);
-            vec3 h0      = vec3((clipP.xy + clipP.w) * halfRes, clipP.w);
-            mat3 toTexel = mat3(vec3((uProjection[0].xy + uProjection[0].w) * halfRes, uProjection[0].w),
-                                vec3((uProjection[1].xy + uProjection[1].w) * halfRes, uProjection[1].w),
-                                vec3((uProjection[2].xy + uProjection[2].w) * halfRes, uProjection[2].w)) * TBN;
-            vec3 zRow    = vec3(TBN[0].z, TBN[1].z, TBN[2].z);
-
-            float occlusion = 0.0;
-            float invSize   = 1.0 / float(uKernelSize);
-            vec2  size      = vec2(halfSize);
-            for (int i = 0; i < uKernelSize; ++i)
-            {
-                vec3 k  = uKernel[i].xyz;
-                vec3 h  = h0 + toTexel * k;
-                vec2 px = h.xy / h.z;
-                if (any(lessThan(px, vec2(0.0))) || any(greaterThanEqual(px, size))) continue;
-
-                float sampleZ = P.z + dot(zRow, k);
-                float sceneZ  = texelFetch(uLinearDepthTex, ivec2(px), 0).r;
-
-                // Fades out occluders far in front of P (e.g. a ship over the floor) instead of haloing them.
-                float rangeCheck = smoothstep(0.0, 1.0, uRadius / max(abs(P.z - sceneZ), 1e-4));
-                occlusion += (sceneZ >= sampleZ + uBias ? 1.0 : 0.0) * rangeCheck;
-            }
-
-            float ao = clamp(1.0 - occlusion * invSize, 0.0, 1.0);
-            FragAO = pow(ao, uIntensity);
-        }
-    )GLSL";
-
-    const char* blurFrag = R"GLSL(
-        #version 450
-        layout(location = 0) out float FragAO;
-
-        layout(set = 1, binding = 0) uniform sampler2D uAOTex;
-        layout(set = 1, binding = 1) uniform sampler2D uLinearDepthTex;
-        layout(set = 2, binding = 0, std140) uniform Pass {
-            float uRadius;
-        };
-
-        void main()
-        {
-            ivec2 size   = textureSize(uAOTex, 0);
-            ivec2 center = ivec2(gl_FragCoord.xy);
-            float zc     = texelFetch(uLinearDepthTex, center, 0).r;
-
-            // 4x4 window = one full rotation tile. Samples across a depth discontinuity are dropped so AO from the
-            // floor doesn't bleed onto the object standing on it (the centre always has weight 1).
-            float sum = 0.0, wsum = 0.0;
-            for (int y = -2; y < 2; ++y)
-            for (int x = -2; x < 2; ++x)
-            {
-                ivec2 px = clamp(center + ivec2(x, y), ivec2(0), size - 1);
-                float w  = max(0.0, 1.0 - abs(texelFetch(uLinearDepthTex, px, 0).r - zc) / uRadius);
-                sum  += texelFetch(uAOTex, px, 0).r * w;
-                wsum += w;
-            }
-            FragAO = sum / max(wsum, 1e-4);
-        }
-    )GLSL";
-
     m_linearDepthPipe = BuildFullscreen("linearDepth", linearDepthFrag, rhi::Format::R32F);
-
-    m_ssaoPipe = BuildFullscreen("ssao", ssaoFrag, rhi::Format::R8);
-
-    m_ssaoBlurPipe = BuildFullscreen("ssaoBlur", blurFrag, rhi::Format::R8);
 }
 
 // SSR at half resolution: view-space linear march with per-pixel jitter against the half-res linear depth, refined by
@@ -461,8 +239,9 @@ void RenderSystem::CompileSSAOShaders()
 // material's own fallback reflection. Weighted by Fresnel and faded at screen edges, distance and roughness.
 void RenderSystem::CompileSSRShader()
 {
-    const char* frag = R"GLSL(
-        #version 450
+    // HIZ 0: steps of a fixed length. Otherwise the ray goes over the pyramid (HiZPyramid.hpp), down to HIZ pixels: the SSR
+    // scale, hence a program for each.
+    const std::string fragHead = R"GLSL(
         layout(location = 0) out vec4 FragColor;
 
         layout(set = 1, binding = 0) uniform sampler2D uSceneTex;        // half-res mipmapped HDR copy
@@ -481,12 +260,20 @@ void RenderSystem::CompileSSRShader()
             float uMaxRoughness;
             float uIntensity;
             float uMaxLod;
+            float uNoise;   // another dither each frame
         };
 
 
         ivec2 gHalf;
 
         float SceneZ(vec2 px) { return texelFetch(uLinearDepthTex, clamp(ivec2(px), ivec2(0), gHalf - 1), 0).r; }
+    #if HIZ
+        #define HIZ_BINDING 6
+        #define HIZ_CELL HIZ
+        float HiZFine(ivec2 cell) { return -SceneZ(vec2(cell)); }
+    #endif
+    )GLSL";
+    const std::string fragBody = R"GLSL(
 
         void main()
         {
@@ -521,10 +308,16 @@ void RenderSystem::CompileSSRShader()
 
             // Start slightly off the surface so the first steps don't hit the pixel itself.
             vec3  origin  = P + N * 0.05;
+        #if HIZ
+            float t;
+            if (!HiZTrace(origin, R, uMaxDistance, uThickness, uSteps, vec2(full), t)) discard;
+            vec4 cH    = uProjection * vec4(origin + R * t, 1.0);
+            vec2 hitUV = cH.xy / cH.w * 0.5 + 0.5;
+        #else
             float stepLen = uMaxDistance / float(uSteps);
 
             // Jittered start: turns step banding into noise that the roughness mip blur mostly hides.
-            float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+            float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy + uNoise, vec2(0.06711056, 0.00583715))));
 
             // Points of the ray project linearly in t: h(t) = hO + hR * t, xy in texels (before the divide) and z = w. So
             // a step costs one multiply-add instead of a matrix multiply.
@@ -573,6 +366,7 @@ void RenderSystem::CompileSSRShader()
 
             vec3 hH    = hO + hR * t;
             vec2 hitUV = hH.xy / (hH.z * vec2(gHalf));
+        #endif
 
             // The depth buffer only holds front faces: landing on a surface facing away from the ray means it went
             // behind something and the colour there is not what would be reflected. Faded, not discarded: with
@@ -600,7 +394,11 @@ void RenderSystem::CompileSSRShader()
         }
     )GLSL";
 
-    m_ssrPipe = BuildFullscreen("ssr", frag, rhi::Format::RGBA16F);
+    m_ssrPipe = BuildFullscreen("ssr", "#version 450\n#define HIZ 0\n" + fragHead + fragBody, rhi::Format::RGBA16F);
+    if (rhi::D().Info().storageFormats)
+        for (int i = 0; i < 3; ++i)
+            m_ssrHiZPipe[i] = BuildFullscreen("ssrHiZ", "#version 450\n#define HIZ " + std::to_string(1 << i) + "\n" + fragHead
+                + HiZPyramid::TraceSource + fragBody, rhi::Format::RGBA16F);
 
     // Scene -> half-res SSR copy. Bilinear at the centre of each 2x2 block = their average (the downsample for free).
     // Not a plain copy: glGenerateMipmap averages, so a single inf/NaN pixel (half-float overflow) would poison a
@@ -637,9 +435,11 @@ void RenderSystem::CompileSSRShader()
         layout(set = 1, binding = 0) uniform sampler2D uTraceTex;        // SSR resolution, premultiplied colour + replace alpha
         layout(set = 1, binding = 1) uniform sampler2D uLinearDepthTex;  // view-space Z at the SSR resolution
         layout(set = 1, binding = 2) uniform sampler2D uDepthTex;        // full-res GBuffer depth
+        layout(set = 1, binding = 3) uniform sampler3D uFogTex;          // VolumetricFog, if there is any
         layout(set = 2, binding = 0, std140) uniform Pass {
             mat4 uInvProjection;
             int uScale;   // SSR resolution divisor
+            float uFogDistance;
         };
 
         void main()
@@ -674,6 +474,8 @@ void RenderSystem::CompileSSRShader()
             }
             vec4 c = sum / wsum;
             if (c.a <= 0.0 && dot(c.rgb, vec3(1.0)) <= 0.0) discard;
+            if (uFogDistance > 0.0)
+                c *= textureLod(uFogTex, vec3(uv, sqrt(clamp(-z / uFogDistance, 0.0, 1.0))), 0.0).a;
             FragColor = c;
         }
     )GLSL";
@@ -684,176 +486,6 @@ void RenderSystem::CompileSSRShader()
     over.srcRGB = over.srcAlpha = rhi::BlendFactor::One;
     over.dstRGB = over.dstAlpha = rhi::BlendFactor::OneMinusSrcAlpha;
     m_ssrCompositePipe = BuildFullscreen("ssrComposite", compositeFrag, rhi::Format::RGBA16F, over);
-}
-
-// Motion blur, after McGuire et al. 2012 ("A Reconstruction Filter for Plausible Motion Blur"). Velocities are blur
-// RADII in pixels (half the displacement during the exposure), clamped to one tile. Tile max + 3x3 neighbour max give
-// every pixel the largest blur that can reach it, so a moving object also smears over the static background around
-// it instead of only inside its own silhouette.
-void RenderSystem::CompileMotionBlurShaders()
-{
-    // Camera motion by reprojecting the depth with last frame's view-projection, plus the object's own motion from the
-    // GBuffer; scaled from "per frame" to the configured shutter time so the blur length doesn't depend on the FPS.
-    const char* velocityFrag = R"GLSL(
-        #version 450
-        layout(location = 0) out vec2 FragVelocity;
-
-        layout(set = 1, binding = 0) uniform sampler2D uDepthTex;           // full-res GBuffer depth
-        layout(set = 1, binding = 1) uniform sampler2D uObjectVelocityTex;  // full-res, UV displacement from object motion
-        layout(set = 2, binding = 0, std140) uniform Pass {
-            mat4 uInvViewProjection;
-            mat4 uPrevViewProjection;
-            float uExposureScale;   // shutter time / this frame's duration
-            float uMaxRadius;   // pixels (= tile size)
-        };
-
-        void main()
-        {
-            ivec2 px   = ivec2(gl_FragCoord.xy);
-            ivec2 size = textureSize(uDepthTex, 0);
-            vec2  uv   = (vec2(px) + 0.5) / vec2(size);
-            float d    = texelFetch(uDepthTex, px, 0).r;
-
-            vec4 world = uInvViewProjection * vec4(uv * 2.0 - 1.0, d, 1.0);
-            world /= world.w;
-            vec4 prev  = uPrevViewProjection * world;
-            vec2 cam   = prev.w > 0.0 ? uv - (prev.xy / prev.w * 0.5 + 0.5) : vec2(0.0);
-
-            vec2  motion = cam + texelFetch(uObjectVelocityTex, px, 0).xy;
-            vec2  radius = motion * vec2(size) * (0.5 * uExposureScale);
-            float len    = length(radius);
-            if (len > uMaxRadius) radius *= uMaxRadius / len;
-            FragVelocity = radius;
-        }
-    )GLSL";
-
-    const char* tileMaxFrag = R"GLSL(
-        #version 450
-        layout(location = 0) out vec2 FragMax;
-        layout(set = 1, binding = 0) uniform sampler2D uVelocityTex;
-        layout(set = 2, binding = 0, std140) uniform Pass {
-            int uTile;
-        };
-
-        void main()
-        {
-            ivec2 size = textureSize(uVelocityTex, 0);
-            ivec2 base = ivec2(gl_FragCoord.xy) * uTile;
-            ivec2 end  = min(base + ivec2(uTile), size);
-
-            vec2  best = vec2(0.0);
-            float bestLen2 = 0.0;
-            for (int y = base.y; y < end.y; ++y)
-            for (int x = base.x; x < end.x; ++x)
-            {
-                vec2  v = texelFetch(uVelocityTex, ivec2(x, y), 0).xy;
-                float l = dot(v, v);
-                if (l > bestLen2) { bestLen2 = l; best = v; }
-            }
-            FragMax = best;
-        }
-    )GLSL";
-
-    const char* neighborMaxFrag = R"GLSL(
-        #version 450
-        layout(location = 0) out vec2 FragMax;
-        layout(set = 1, binding = 0) uniform sampler2D uTileMaxTex;
-
-        void main()
-        {
-            ivec2 size = textureSize(uTileMaxTex, 0);
-            ivec2 t    = ivec2(gl_FragCoord.xy);
-
-            vec2  best = vec2(0.0);
-            float bestLen2 = 0.0;
-            for (int y = -1; y <= 1; ++y)
-            for (int x = -1; x <= 1; ++x)
-            {
-                vec2  v = texelFetch(uTileMaxTex, clamp(t + ivec2(x, y), ivec2(0), size - 1), 0).xy;
-                float l = dot(v, v);
-                if (l > bestLen2) { bestLen2 = l; best = v; }
-            }
-            FragMax = best;
-        }
-    )GLSL";
-
-    const char* gatherFrag = R"GLSL(
-        #version 450
-        layout(location = 0) out vec4 FragColor;
-
-        layout(set = 1, binding = 0) uniform sampler2D uSourceTex;       // copy of the HDR scene
-        layout(set = 1, binding = 1) uniform sampler2D uVelocityTex;     // full-res blur radius (px)
-        layout(set = 1, binding = 2) uniform sampler2D uNeighborMaxTex;  // per tile: largest radius that can reach it
-        layout(set = 1, binding = 3) uniform sampler2D uLinearDepthTex;  // view-space Z at the SSAO resolution (background = -1e6)
-        layout(set = 2, binding = 0, std140) uniform Pass {
-            int uDepthScale;   // its resolution divisor
-            int uTile;
-            int uSamples;
-        };
-
-        // Depth range (world units) over which "in front" / "behind" blend instead of switching hard.
-        const float kSoftZ = 1.0;
-
-        float Dist(ivec2 p)
-        {
-            ivec2 depthSize = textureSize(uLinearDepthTex, 0);
-            return -texelFetch(uLinearDepthTex, min(p / uDepthScale, depthSize - 1), 0).r;
-        }
-
-        // 1 when a is closer to the camera than (or level with) b.
-        float Closer(float a, float b) { return clamp(1.0 - (a - b) / kSoftZ, 0.0, 1.0); }
-        // Does a blur of radius r starting at one point reach a point dist pixels away?
-        float Cone(float dist, float r)     { return clamp(1.0 - dist / r, 0.0, 1.0); }
-        float Cylinder(float dist, float r) { return 1.0 - smoothstep(0.95 * r, 1.05 * r, dist); }
-
-        void main()
-        {
-            ivec2 X    = ivec2(gl_FragCoord.xy);
-            ivec2 size = textureSize(uSourceTex, 0);
-
-            vec2 vn = texelFetch(uNeighborMaxTex, X / uTile, 0).xy;
-            if (dot(vn, vn) < 0.25) discard; // nothing moves near here: the scene is already right
-
-            vec2  vX    = texelFetch(uVelocityTex, X, 0).xy;
-            float rX    = max(length(vX), 0.5);
-            float zX    = Dist(X);
-            vec2  pX    = vec2(X) + 0.5;
-            vec2  invSz = 1.0 / vec2(size);
-
-            // The pixel itself, weighted so a sharp (slow) pixel keeps most of its own colour.
-            float wsum = 1.0 / rX;
-            vec4  sum  = texture(uSourceTex, pX * invSz) * wsum;
-
-            // Per-pixel jitter of the sample positions: banding becomes fine noise.
-            float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
-
-            for (int i = 0; i < uSamples; ++i)
-            {
-                float t    = mix(-1.0, 1.0, (float(i) + 1.0 + jitter) / (float(uSamples) + 1.0));
-                vec2  pY   = pX + vn * t;
-                ivec2 Y    = clamp(ivec2(pY), ivec2(0), size - 1);
-                float dist = length(vn * t);
-
-                float rY = max(length(texelFetch(uVelocityTex, Y, 0).xy), 0.5);
-                float zY = Dist(Y);
-
-                // Y in front and blurred over X | Y behind, seen through X's own blur | both blurred together.
-                float a = Closer(zY, zX) * Cone(dist, rY)
-                        + Closer(zX, zY) * Cone(dist, rX)
-                        + Cylinder(dist, rY) * Cylinder(dist, rX) * 2.0;
-
-                sum  += texture(uSourceTex, pY * invSz) * a;
-                wsum += a;
-            }
-
-            FragColor = vec4((sum / wsum).rgb, 1.0);
-        }
-    )GLSL";
-
-    m_mbVelocityPipe = BuildFullscreen("mbVelocity", velocityFrag, rhi::Format::RG16F);
-    m_mbTileMaxPipe = BuildFullscreen("mbTileMax", tileMaxFrag, rhi::Format::RG16F);
-    m_mbNeighborMaxPipe = BuildFullscreen("mbNeighborMax", neighborMaxFrag, rhi::Format::RG16F);
-    m_mbGatherPipe = BuildFullscreen("mbGather", gatherFrag, rhi::Format::RGBA16F);
 }
 
 void RenderSystem::CompileGBufferShader()

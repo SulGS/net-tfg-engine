@@ -24,8 +24,10 @@ namespace FrameUniforms
         glm::ivec4 shadowSamples;
         int32_t lightGridEnabled; int32_t lightGridTilesX; int32_t envEnabled;      int32_t envProbeCount;
         float envMaxLod;          float envIntensity;      int32_t envDebugView;    float envSkyStandIn;
+        glm::vec4 noise;          // x = NoiseOffset of this frame, y = 1: there are contact shadows, z = 1: decals
+        glm::vec4 fogDepthPlane, fogParams;
     };
-    static_assert(sizeof(Block) == 80, "FrameUniforms::Block must match the std140 layout of EngineFrame");
+    static_assert(sizeof(Block) == 128, "FrameUniforms::Block must match the std140 layout of EngineFrame");
 
     inline constexpr const char* Source = R"GLSL(
 #ifndef ENGINE_FRAME_GLSL
@@ -37,6 +39,12 @@ layout(set = 0, binding = 0, std140) uniform EngineFrame {
     ivec4 uShadowSamples;    // PCSS taps: x/y point blocker search / PCF, z/w directional (shadow filter quality)
     int   uLightGridEnabled; int uLightGridTilesX;  int uEnvEnabled;     int uEnvProbeCount;
     float uEnvMaxLod;        float uEnvIntensity;   int uEnvDebugView;   float uEnvSkyStandIn;   // see env_lighting.glsl
+    vec4  uFrameNoise;       // x: add it to gl_FragCoord.xy in a dither pattern to get another one each frame, which
+                             // temporal anti-aliasing then averages. 0 without it: the pattern stays still
+                             // y: 1 = the contact shadow mask holds this view (DefaultShader.hpp)
+                             // z: 1 = there are decals in this view (engine/decals.glsl)
+    vec4  uFogDepthPlane;    // dot with (world position, 1) = view depth; see engine/fog.glsl
+    vec4  uFogParams;        // x = reach of the fog (0: none), yz = 1 / render size
 };
 #endif
 )GLSL";

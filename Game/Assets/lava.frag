@@ -11,6 +11,8 @@ layout(location = 4) in vec3 vN;
 
 #ifndef GBUFFER_PASS // the GBuffer variant writes the engine's GBuffer instead, see GBufferVariant.hpp
 layout(location = 0) out vec4 FragColor;
+#else
+layout(location = 5) in vec3 vPrevWorldPos;
 #endif
 
 // Units 0-4 are the PBR texture maps (albedo, normal, metal/rough, occlusion,
@@ -507,6 +509,7 @@ void main()
     // whitish patches. No fallback reflection of its own, so SSR adds on top.
     float ssrRoughness = mix(0.4, 0.85, clamp(ridge * 1.4, 0.0, 1.0));
     WriteGBuffer(N, ssrRoughness, 0.0, albedo, false);
+    WriteObjectVelocity(vWorldPos, vPrevWorldPos);
 #else
     vec3 V = normalize(uCameraPos - vWorldPos);
 

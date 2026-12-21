@@ -13,6 +13,7 @@
 //           Render/<timestamp>_<upscaler>.png; only when the render resolution isn't native
 //   F7      one capture per quality preset (VeryLow..Ultra) of the same frozen frame, each once its reflection probes
 //           are recaptured, as Render/<timestamp>_<preset>.png; all graphics settings restored afterwards
+//   F8      the same per anti-aliasing technique (off, FXAA, TAA, MSAA 2x/4x/8x), as Render/<timestamp>_aa_<technique>.png
 //   F9      freeze / unfreeze the scene (Utils/SceneFreeze.hpp)
 //   F11     final frame only, without HUD/UI, to Render/<timestamp>.png
 //   F12     every render pass + all render targets to Render/<timestamp>/

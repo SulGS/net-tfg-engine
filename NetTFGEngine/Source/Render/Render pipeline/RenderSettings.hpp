@@ -37,6 +37,22 @@ enum class UpscaleMode
     NIS      = 3,
 };
 
+// How edges are smoothed; one technique at a time.
+// FXAA: a filter on the finished image. The cheapest; softens a little and does nothing for what flickers in motion.
+// TAA: averages frames drawn with sub-pixel offsets (Passes/TemporalAA.hpp). Also calms highlights and noise inside
+// surfaces; needs the GBuffer, which the two lowest presets don't draw for anything else.
+// MSAA: several samples per pixel on the edges of the geometry only. The sharpest in motion, and the most expensive.
+// Explicit values: they are what render_settings.cfg stores ("antiAliasing"), so new ones go at the end.
+enum class AntiAliasing
+{
+    None   = 0,
+    FXAA   = 1,
+    TAA    = 2,
+    MSAA2x = 3,
+    MSAA4x = 4,
+    MSAA8x = 5,
+};
+
 // Windowed: normal decorated window. Borderless: undecorated window sized to
 // cover the monitor (a.k.a. "borderless fullscreen"), keeps alt-tab fast.
 // Fullscreen: exclusive fullscreen via glfwSetWindowMonitor.
@@ -113,6 +129,13 @@ public:
     void  setNISSharpness(float v) { m_nisSharpness = std::clamp(v, 0.0f, 1.0f); }
     float getNISSharpness() const { return m_nisSharpness; }
 
+    // RUNTIME — POST-PROCESS RESOLUTION: with a render resolution below the window's, scale the finished HDR scene first and
+    // run motion blur, bloom and tone mapping at the window's (RenderSystem::HandOverScene), instead of scaling the final
+    // image with the upscaler above, which then has nothing left to do. Sharper effects, at their full cost. Off: for
+    // trying things, and what a temporal upscaler needs.
+    void setPostAtOutputResolution(bool v) { m_postAtOutputResolution = v; }
+    bool getPostAtOutputResolution() const { return m_postAtOutputResolution; }
+
     // RUNTIME — WINDOW: same as above; AppWindow applies it via
     // setVSync(). Off by default so the targetFPS pacer above is the only
     // frame cap unless the player opts back into vsync.
@@ -138,9 +161,6 @@ public:
 
     void setMaxShadowLights(int v) { m_maxShadowLights = v; }
     int  getMaxShadowLights()const { return m_maxShadowLights; }
-
-    void setMsaaSamples(int v) { m_msaaSamples = std::max(1, v); }
-    int  getMsaaSamples()    const { return m_msaaSamples; }
 
     void  setAnisotropy(float v) { m_anisotropy = v; }
     float getAnisotropy()    const { return m_anisotropy; }
@@ -244,13 +264,31 @@ public:
     void  setBloomStrength(float v) { m_bloomStrength = v; }
     float getBloomStrength()     const { return m_bloomStrength; }
 
+    // How wide the glow spreads: each one is a halving of the image (BloomPass::Settings::levels).
     void setBloomPasses(int v) { m_bloomPasses = v; }
     int  getBloomPasses()        const { return m_bloomPasses; }
 
-    // RUNTIME — FXAA
-    void setFXAAEnabled(bool v) { m_fxaaEnabled = v; }
-    bool getFXAAEnabled()              const { return m_fxaaEnabled; }
+    // RUNTIME — ANTI-ALIASING (see the enum). RenderSystem reinits by itself when the sample count changes.
+    void setAntiAliasing(AntiAliasing v) { m_antiAliasing = v; }
+    AntiAliasing getAntiAliasing()     const { return m_antiAliasing; }
+    bool getTaaEnabled()               const { return m_antiAliasing == AntiAliasing::TAA; }
+    bool getFXAAEnabled()              const { return m_antiAliasing == AntiAliasing::FXAA; }
+    // Samples per pixel of the scene: 1 without MSAA. The GPU may allow fewer (RenderSystem::Init).
+    int  getMsaaSamples()              const
+    {
+        switch (m_antiAliasing) {
+        case AntiAliasing::MSAA2x: return 2;
+        case AntiAliasing::MSAA4x: return 4;
+        case AntiAliasing::MSAA8x: return 8;
+        default:                   return 1;
+        }
+    }
 
+    // TAA: 0 = as it comes out, a little soft .. 1.
+    void  setTaaSharpness(float v) { m_taaSharpness = std::clamp(v, 0.0f, 1.0f); }
+    float getTaaSharpness()            const { return m_taaSharpness; }
+
+    // FXAA
     void  setFXAASubpix(float v) { m_fxaaSubpix = v; }
     float getFXAASubpix()              const { return m_fxaaSubpix; }
 
@@ -270,9 +308,6 @@ public:
 
     void  setSSAORadius(float v) { m_ssaoRadius = v; }
     float getSSAORadius()        const { return m_ssaoRadius; }
-
-    void  setSSAOBias(float v) { m_ssaoBias = v; }
-    float getSSAOBias()          const { return m_ssaoBias; }
 
     void  setSSAOIntensity(float v) { m_ssaoIntensity = v; }
     float getSSAOIntensity()     const { return m_ssaoIntensity; }
@@ -336,6 +371,48 @@ public:
     void setEnvDebugView(bool v) { m_envDebugView = v; }
     bool getEnvDebugView()             const { return m_envDebugView; }
 
+    // RUNTIME — CONTACT SHADOWS of the directional light (Passes/ContactShadows.hpp), as long as its component says.
+    void setContactShadowsEnabled(bool v) { m_contactShadowsEnabled = v; }
+    bool getContactShadowsEnabled()    const { return m_contactShadowsEnabled; }
+
+    // RUNTIME — DECALS: whether a scene's DecalComponents are drawn (Passes/DecalPass.hpp). Nothing without them; with one in
+    // view the GBuffer is needed.
+    void setDecalsEnabled(bool v) { m_decalsEnabled = v; }
+    bool getDecalsEnabled()            const { return m_decalsEnabled; }
+
+    // RUNTIME — SSGI: light bounced between the surfaces on screen (Passes/ScreenSpaceGI.hpp). 0 = off, 1 = low .. 3 = high
+    // (rays per pixel and how far each is followed). Off in every preset: it changes the look of a scene tuned without it.
+    static constexpr int kSSGIQualityLevels = 4;
+    void  setSSGIQuality(int v) { m_ssgiQuality = std::clamp(v, 0, kSSGIQualityLevels - 1); }
+    int   getSSGIQuality()             const { return m_ssgiQuality; }
+    void  setSSGIIntensity(float v) { m_ssgiIntensity = std::max(0.0f, v); }
+    float getSSGIIntensity()           const { return m_ssgiIntensity; }
+
+    // RUNTIME — HIERARCHICAL Z (Passes/HiZPyramid.hpp). SSR rays that cross empty space in big steps and never jump over
+    // something thin, instead of steps of a fixed length (SSRSteps is then the most they can take); and skipping the meshes
+    // hidden behind others (Passes/OcclusionCuller.hpp).
+    void setSSRHiZ(bool v) { m_ssrHiZ = v; }
+    bool getSSRHiZ()                   const { return m_ssrHiZ; }
+    void setOcclusionCullingEnabled(bool v) { m_occlusionCulling = v; }
+    bool getOcclusionCullingEnabled()  const { return m_occlusionCulling; }
+
+    // RenderSystem reinits by itself when it changes — ASYNC COMPUTE: the passes that can, on the GPU's compute queue, next
+    // to the shadow maps (rhi::ComputePassDesc::async). The image is the same. Nothing where there is no such queue
+    // (OpenGL, most integrated GPUs).
+    void setAsyncComputeEnabled(bool v) { m_asyncCompute = v; }
+    bool getAsyncComputeEnabled()      const { return m_asyncCompute; }
+
+    // RUNTIME — VOLUMETRIC FOG: whether a scene's VolumetricFogComponent is drawn, and the size of its grid (0 = low .. 3 =
+    // ultra, VolumetricFog::kQualityLevels). Costs nothing in a scene without one. Needs compute shaders.
+    void setVolumetricsEnabled(bool v) { m_volumetricsEnabled = v; }
+    bool getVolumetricsEnabled()       const { return m_volumetricsEnabled; }
+    void setVolumetricsQuality(int v) { m_volumetricsQuality = std::clamp(v, 0, 3); }
+    int  getVolumetricsQuality()       const { return m_volumetricsQuality; }
+    // The sun's shafts through the fog as sharp as its shadows: each pixel follows its own ray over the shadow map (6 to 16
+    // samples at half resolution, by the quality above) instead of the grid's.
+    void setVolumetricsSharpShadows(bool v) { m_volumetricsSharpShadows = v; }
+    bool getVolumetricsSharpShadows()  const { return m_volumetricsSharpShadows; }
+
     // RUNTIME — MOTION BLUR: camera + per-object, reconstructed from a velocity buffer (McGuire-style tile/neighbour
     // max, so blur spills past silhouettes). Strength is the shutter time as a fraction of a 1/60 s frame (0.5 = the
     // classic 180° shutter at 60 FPS); the blur length is independent of the actual frame rate. Samples per pixel.
@@ -361,7 +438,22 @@ public:
         return readSettings(f);
     }
 
-    // Every setting as text, the render_settings.cfg format (debug F7 puts them back after its preset sweep).
+    // Anti-aliasing from a file that still has the separate settings. The file always held all of them, chosen or not: the
+    // values the preset used to have mean the player never touched them, and get what the preset uses now.
+    void migrateAntiAliasing(int msaa, bool fxaa, int taa)
+    {
+        static constexpr int  kOldMsaa[5] = { 1, 1, 2, 4, 8 };
+        static constexpr bool kOldFxaa[5] = { false, true, true, true, true };
+        const int p = static_cast<int>(m_preset);
+        if (taa == 1) setAntiAliasing(AntiAliasing::TAA);
+        else if (taa < 0 && msaa == kOldMsaa[p] && fxaa == kOldFxaa[p]) return;
+        else if (msaa >= 8) setAntiAliasing(AntiAliasing::MSAA8x);
+        else if (msaa >= 4) setAntiAliasing(AntiAliasing::MSAA4x);
+        else if (msaa >= 2) setAntiAliasing(AntiAliasing::MSAA2x);
+        else setAntiAliasing(fxaa ? AntiAliasing::FXAA : AntiAliasing::None);
+    }
+
+    // Every setting as text, the render_settings.cfg format (debug F7 and F8 put them back after their sweeps).
     std::string snapshot() const
     {
         std::ostringstream o;
@@ -412,6 +504,10 @@ public:
             break;
         }
 
+        // Up to v0.5.0 the anti-aliasing was these separate settings (and "taa" only in development builds after it).
+        bool hasAntiAliasing = false, oldFxaa = false;
+        int  oldMsaa = 0, oldTaa = -1;   // 0 / -1: not in the file
+
         int applied = 0;
 
         for (const auto& e : entries)
@@ -435,6 +531,7 @@ public:
             {
                 if (i >= 0 && i <= static_cast<int>(UpscaleMode::NIS)) setUpscaleMode(static_cast<UpscaleMode>(i));
             }
+            else if (k == "postAtOutput")         setPostAtOutputResolution(b);
             else if (k == "fsrSharpness")         setFSRSharpness(v);
             else if (k == "nisSharpness")         setNISSharpness(v);
             else if (k == "vsync")                setVsyncEnabled(b);
@@ -442,7 +539,11 @@ public:
             else if (k == "debugMode")            setDebugModeEnabled(b);
             else if (k == "maxLights")            setMaxLights(i);
             else if (k == "maxShadowLights")      setMaxShadowLights(i);
-            else if (k == "msaaSamples")          setMsaaSamples(i);
+            else if (k == "antiAliasing")
+            {
+                if (i >= 0 && i <= static_cast<int>(AntiAliasing::MSAA8x)) { setAntiAliasing(static_cast<AntiAliasing>(i)); hasAntiAliasing = true; }
+            }
+            else if (k == "msaaSamples")          oldMsaa = i;
             else if (k == "anisotropy")           setAnisotropy(v);
 
             else if (k == "pointShadows")         setPointShadowsEnabled(b);
@@ -472,7 +573,19 @@ public:
             else if (k == "bloomStrength")        setBloomStrength(v);
             else if (k == "bloomPasses")          setBloomPasses(i);
 
-            else if (k == "fxaa")                 setFXAAEnabled(b);
+            else if (k == "contactShadows")       setContactShadowsEnabled(b);
+            else if (k == "volumetrics")          setVolumetricsEnabled(b);
+            else if (k == "decals")               setDecalsEnabled(b);
+            else if (k == "ssgiQuality")          setSSGIQuality(i);
+            else if (k == "ssgiIntensity")        setSSGIIntensity(v);
+            else if (k == "ssrHiZ")               setSSRHiZ(b);
+            else if (k == "occlusionCulling")     setOcclusionCullingEnabled(b);
+            else if (k == "asyncCompute")         setAsyncComputeEnabled(b);
+            else if (k == "volumetricsQuality")   setVolumetricsQuality(i);
+            else if (k == "volumetricsSharp")     setVolumetricsSharpShadows(b);
+            else if (k == "taa")                  oldTaa = b ? 1 : 0;
+            else if (k == "taaSharpness")         setTaaSharpness(v);
+            else if (k == "fxaa")                 oldFxaa = b;
             else if (k == "fxaaSubpix")           setFXAASubpix(v);
             else if (k == "fxaaEdgeThreshold")    setFXAAEdgeThreshold(v);
             else if (k == "fxaaEdgeThresholdMin") setFXAAEdgeThresholdMin(v);
@@ -481,7 +594,6 @@ public:
             else if (k == "ssaoSamples")          setSSAOSamples(i);
             else if (k == "ssaoResolutionScale")  setSSAOResolutionScale(i);
             else if (k == "ssaoRadius")           setSSAORadius(v);
-            else if (k == "ssaoBias")             setSSAOBias(v);
             else if (k == "ssaoIntensity")        setSSAOIntensity(v);
 
             else if (k == "ssr")                  setSSREnabled(b);
@@ -509,6 +621,7 @@ public:
 
         // Nothing recognised at all: treat it as garbage rather than as a
         // successful load of zero settings.
+        if (!hasAntiAliasing && (oldMsaa > 0 || oldTaa >= 0)) migrateAntiAliasing(oldMsaa, oldFxaa, oldTaa);
         return applied > 0;
     }
 
@@ -535,6 +648,7 @@ public:
         f << "windowHeight " << m_windowHeight << "\n";
         f << "renderHeight " << m_renderHeight << "\n";
         f << "upscaleMode " << static_cast<int>(m_upscaleMode) << "\n";
+        f << "postAtOutput " << (m_postAtOutputResolution ? 1 : 0) << "\n";
         f << "fsrSharpness " << m_fsrSharpness << "\n";
         f << "nisSharpness " << m_nisSharpness << "\n";
         f << "vsync " << (m_vsyncEnabled ? 1 : 0) << "\n";
@@ -543,7 +657,7 @@ public:
 
         f << "maxLights " << m_maxLights << "\n";
         f << "maxShadowLights " << m_maxShadowLights << "\n";
-        f << "msaaSamples " << m_msaaSamples << "\n";
+        f << "antiAliasing " << static_cast<int>(m_antiAliasing) << "\n";
         f << "anisotropy " << m_anisotropy << "\n";
 
         f << "pointShadows " << (m_shadowsEnabled ? 1 : 0) << "\n";
@@ -573,7 +687,7 @@ public:
         f << "bloomStrength " << m_bloomStrength << "\n";
         f << "bloomPasses " << m_bloomPasses << "\n";
 
-        f << "fxaa " << (m_fxaaEnabled ? 1 : 0) << "\n";
+        f << "taaSharpness " << m_taaSharpness << "\n";
         f << "fxaaSubpix " << m_fxaaSubpix << "\n";
         f << "fxaaEdgeThreshold " << m_fxaaEdgeThreshold << "\n";
         f << "fxaaEdgeThresholdMin " << m_fxaaEdgeThresholdMin << "\n";
@@ -582,7 +696,6 @@ public:
         f << "ssaoSamples " << m_ssaoSamples << "\n";
         f << "ssaoResolutionScale " << m_ssaoResolutionScale << "\n";
         f << "ssaoRadius " << m_ssaoRadius << "\n";
-        f << "ssaoBias " << m_ssaoBias << "\n";
         f << "ssaoIntensity " << m_ssaoIntensity << "\n";
 
         f << "ssr " << (m_ssrEnabled ? 1 : 0) << "\n";
@@ -596,6 +709,17 @@ public:
         f << "envLighting " << (m_envLightingEnabled ? 1 : 0) << "\n";
         f << "envIntensity " << m_envIntensity << "\n";
         f << "envQuality " << m_envQuality << "\n";
+
+        f << "contactShadows " << (m_contactShadowsEnabled ? 1 : 0) << "\n";
+        f << "volumetrics " << (m_volumetricsEnabled ? 1 : 0) << "\n";
+        f << "volumetricsQuality " << m_volumetricsQuality << "\n";
+        f << "volumetricsSharp " << (m_volumetricsSharpShadows ? 1 : 0) << "\n";
+        f << "decals " << (m_decalsEnabled ? 1 : 0) << "\n";
+        f << "ssgiQuality " << m_ssgiQuality << "\n";
+        f << "ssgiIntensity " << m_ssgiIntensity << "\n";
+        f << "ssrHiZ " << (m_ssrHiZ ? 1 : 0) << "\n";
+        f << "occlusionCulling " << (m_occlusionCulling ? 1 : 0) << "\n";
+        f << "asyncCompute " << (m_asyncCompute ? 1 : 0) << "\n";
 
         f << "motionBlur " << (m_motionBlurEnabled ? 1 : 0) << "\n";
         f << "motionBlurStrength " << m_motionBlurStrength << "\n";
@@ -623,6 +747,7 @@ public:
     {
         static const char* kPreset[] = { "VeryLow", "Low", "Medium", "High", "Ultra" };
         static const char* kWindow[] = { "Windowed", "Borderless", "Fullscreen" };
+        static const char* kAntiAliasing[] = { "off", "FXAA", "TAA", "MSAA 2x", "MSAA 4x", "MSAA 8x" };
         static const char* kUpscale[] = { "Bilinear", "FSR1", "Nearest", "NIS" };
         auto pick = [](const char* const* names, int count, int i) { return (i >= 0 && i < count) ? names[i] : "?"; };
         auto onOff = [](bool b) { return b ? "on" : "off"; };
@@ -636,16 +761,21 @@ public:
           << " (" << pick(kUpscale, 4, static_cast<int>(m_upscaleMode)) << ")"
           << " | VSync " << onOff(m_vsyncEnabled)
           << " | FPS limit " << (m_targetFPS > 0 ? std::to_string(m_targetFPS) : std::string("none"))
-          << " | MSAA " << m_msaaSamples << "x"
+          << " | AA " << pick(kAntiAliasing, 6, static_cast<int>(m_antiAliasing))
           << " | aniso " << m_anisotropy << "x"
           << " | textures mip " << m_baseMip << (m_useCompression ? " compressed" : " uncompressed")
           << " | point shadows " << (m_shadowsEnabled ? std::to_string(m_shadowRes) + " x" + std::to_string(m_maxShadowLights) : std::string("off"))
           << " | dir shadows " << (m_dirShadowsEnabled ? std::to_string(m_dirShadowRes) + " detail " + std::to_string(m_dirShadowDetail) : std::string("off"))
           << " | shadow filter " << m_shadowFilterQuality
           << " | SSAO " << (m_ssaoEnabled ? std::to_string(m_ssaoSamples) + " samples 1/" + std::to_string(m_ssaoResolutionScale) : std::string("off"))
-          << " | SSR " << (m_ssrEnabled ? std::to_string(m_ssrSteps) + " steps 1/" + std::to_string(m_ssrResolutionScale) : std::string("off"))
+          << " | SSR " << (m_ssrEnabled ? std::to_string(m_ssrSteps) + (m_ssrHiZ ? " steps Hi-Z 1/" : " steps 1/") + std::to_string(m_ssrResolutionScale) : std::string("off"))
           << " | bloom " << (m_bloomEnabled ? std::to_string(m_bloomPasses) + " passes" : std::string("off"))
-          << " | FXAA " << onOff(m_fxaaEnabled)
+          << " | contact shadows " << onOff(m_contactShadowsEnabled)
+          << " | volumetrics " << (m_volumetricsEnabled ? std::to_string(m_volumetricsQuality) : std::string("off"))
+          << " | decals " << onOff(m_decalsEnabled)
+          << " | SSGI " << (m_ssgiQuality > 0 ? std::to_string(m_ssgiQuality) : std::string("off"))
+          << " | occlusion culling " << onOff(m_occlusionCulling)
+          << " | async compute " << onOff(m_asyncCompute)
           << " | motion blur " << (m_motionBlurEnabled ? std::to_string(m_motionBlurSamples) + " samples" : std::string("off"))
           << " | env " << (m_envLightingEnabled ? std::to_string(getEnvMapResolution()) + (getEnvProbesEnabled() ? " + probes" : " sky only") : std::string("off"))
           << " | max lights " << m_maxLights;
@@ -773,7 +903,6 @@ private:
             m_useCompression = true;
             m_maxLights = 64;
             m_maxShadowLights = 0;
-            m_msaaSamples = 1;
             m_anisotropy = 1.0f;
             m_shadowsEnabled = false;
             m_shadowRes = 128;
@@ -786,11 +915,11 @@ private:
             m_shadowFilterQuality = 0;
             applyToneDefaults();
             m_bloomEnabled = false;
-            m_fxaaEnabled = false;
             m_ssaoEnabled = false;
             m_ssrEnabled = false;
             applyScreenSpaceDefaults(16, 4, 32, 4, false, 8);
             applyEnvDefaults(0);
+            applyModernDefaults(0);
             break;
 
         case QualityPreset::Low:
@@ -798,7 +927,6 @@ private:
             m_useCompression = true;
             m_maxLights = 128;
             m_maxShadowLights = 2;
-            m_msaaSamples = 1;
             m_anisotropy = 2.0f;
             m_shadowsEnabled = false;
             m_shadowRes = 256;
@@ -811,11 +939,11 @@ private:
             m_shadowFilterQuality = 1;
             applyToneDefaults();
             m_bloomEnabled = false;
-            m_fxaaEnabled = true;
             m_ssaoEnabled = false;
             m_ssrEnabled = false;
             applyScreenSpaceDefaults(16, 4, 32, 4, false, 8);
             applyEnvDefaults(1);
+            applyModernDefaults(1);
             break;
 
         case QualityPreset::Medium:
@@ -823,7 +951,6 @@ private:
             m_useCompression = true;
             m_maxLights = 256;
             m_maxShadowLights = 4;
-            m_msaaSamples = 2;
             m_anisotropy = 4.0f;
             m_shadowsEnabled = true;
             m_shadowRes = 512;
@@ -839,11 +966,11 @@ private:
             m_bloomThreshold = 0.65f;
             m_bloomStrength = 0.25f;
             m_bloomPasses = 3;
-            m_fxaaEnabled = true;
             m_ssaoEnabled = true;
             m_ssrEnabled = false;
             applyScreenSpaceDefaults(16, 2, 32, 4, false, 8);
             applyEnvDefaults(2);
+            applyModernDefaults(2);
             break;
 
         case QualityPreset::High:
@@ -851,7 +978,6 @@ private:
             m_useCompression = true;
             m_maxLights = 512;
             m_maxShadowLights = 8;
-            m_msaaSamples = 4;
             m_anisotropy = 8.0f;
             m_shadowsEnabled = true;
             m_shadowRes = 1024;
@@ -867,11 +993,11 @@ private:
             m_bloomThreshold = 0.65f;
             m_bloomStrength = 0.25f;
             m_bloomPasses = 5;
-            m_fxaaEnabled = true;
             m_ssaoEnabled = true;
             m_ssrEnabled = true;
             applyScreenSpaceDefaults(32, 2, 48, 2, true, 12);
             applyEnvDefaults(3);
+            applyModernDefaults(3);
             break;
 
         case QualityPreset::Ultra:
@@ -879,7 +1005,6 @@ private:
             m_useCompression = false;
             m_maxLights = 1024;
             m_maxShadowLights = 16;
-            m_msaaSamples = 8;
             m_anisotropy = 16.0f;
             m_shadowsEnabled = true;
             m_shadowRes = 2048;
@@ -895,11 +1020,11 @@ private:
             m_bloomThreshold = 0.65f;
             m_bloomStrength = 0.25f;
             m_bloomPasses = 8;
-            m_fxaaEnabled = true;
             m_ssaoEnabled = true;
             m_ssrEnabled = true;
             applyScreenSpaceDefaults(64, 1, 96, 1, true, 16);
             applyEnvDefaults(4);
+            applyModernDefaults(4);
             break;
         }
     }
@@ -936,13 +1061,32 @@ private:
         m_motionBlurStrength = 0.5f;
         m_ssaoSamples = ssaoSamples;
         m_ssaoRadius = 1.5f;
-        m_ssaoBias = 0.05f;
         m_ssaoIntensity = 1.5f;
         m_ssrSteps = ssrSteps;
         m_ssrMaxDistance = 60.0f;
         m_ssrThickness = 1.5f;
         m_ssrMaxRoughness = 0.6f;
         m_ssrIntensity = 1.0f;
+    }
+
+    // Passes of Passes/ by preset (0 = very low .. 4 = ultra).
+    void applyModernDefaults(int tier)
+    {
+        // Low doesn't draw the GBuffer, so there TAA would cost drawing the scene twice. MSAA is left to the player.
+        static constexpr AntiAliasing kAA[5] = { AntiAliasing::None, AntiAliasing::FXAA, AntiAliasing::TAA, AntiAliasing::TAA, AntiAliasing::TAA };
+        m_antiAliasing = kAA[tier];
+        m_taaSharpness = 0.25f;
+        m_contactShadowsEnabled = tier >= 3;
+        m_volumetricsEnabled = tier >= 2;
+        static constexpr int kVolumetrics[5] = { 0, 0, 0, 2, 3 };
+        m_volumetricsQuality = kVolumetrics[tier];
+        m_volumetricsSharpShadows = false;   // ~+1 ms; only thin layers of mist show the difference
+        m_decalsEnabled = true;
+        m_ssgiQuality = 0;
+        m_ssgiIntensity = 1.0f;
+        m_ssrHiZ = false;
+        m_occlusionCulling = false;
+        m_asyncCompute = false;
     }
 
     // Environment lighting is on in every preset (a handful of texture reads per pixel); only its quality tier scales.
@@ -967,6 +1111,7 @@ private:
     int        m_windowHeight = 720;
     int        m_renderHeight = 0;   // 0 = native
     UpscaleMode m_upscaleMode = UpscaleMode::FSR1;
+    bool        m_postAtOutputResolution = false;
     float       m_fsrSharpness = 0.8f;
     float       m_nisSharpness = 0.5f;   // the SDK's neutral value (its sample app and driver default)
     bool       m_vsyncEnabled = false;
@@ -978,7 +1123,6 @@ private:
     // Init-time
     int   m_maxLights = 512;
     int   m_maxShadowLights = 8;
-    int   m_msaaSamples = 4;
     float m_anisotropy = 8.0f;
 
     // Runtime — point light shadows
@@ -1012,8 +1156,11 @@ private:
     float m_bloomStrength = 0.04f;
     int   m_bloomPasses = 4;
 
+    // Anti-aliasing
+    AntiAliasing m_antiAliasing = AntiAliasing::TAA;
+    float m_taaSharpness = 0.25f;
+
     // FXAA
-    bool  m_fxaaEnabled = true;
     float m_fxaaSubpix = 0.75f;
     float m_fxaaEdgeThreshold = 0.125f;
     float m_fxaaEdgeThresholdMin = 0.0833f;
@@ -1023,7 +1170,6 @@ private:
     int   m_ssaoSamples = 32;
     int   m_ssaoResolutionScale = 2;
     float m_ssaoRadius = 1.5f;
-    float m_ssaoBias = 0.05f;
     float m_ssaoIntensity = 1.5f;
 
     // SSR
@@ -1040,6 +1186,22 @@ private:
     float m_envIntensity = 1.0f;
     int   m_envQuality = 3;
     bool  m_envDebugView = false;
+
+    // Contact shadows
+    bool  m_contactShadowsEnabled = true;
+
+    // Volumetric fog
+    bool  m_volumetricsEnabled = true;
+    int   m_volumetricsQuality = 2;
+    bool  m_volumetricsSharpShadows = false;
+
+    // Decals, SSGI, hierarchical Z, async compute
+    bool  m_decalsEnabled = true;
+    int   m_ssgiQuality = 0;
+    float m_ssgiIntensity = 1.0f;
+    bool  m_ssrHiZ = false;
+    bool  m_occlusionCulling = false;
+    bool  m_asyncCompute = false;
 
     // Motion blur
     bool  m_motionBlurEnabled = true;

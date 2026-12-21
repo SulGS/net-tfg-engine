@@ -260,6 +260,7 @@ public:
         glGetError();   // the query isn't core before 4.6
         m_info.maxAnisotropy = std::max(1.0f, aniso);
         m_info.compute = glDispatchCompute && glBindImageTexture && glMemoryBarrier;
+        m_info.storageFormats = m_info.compute;
         // The extension SPIRV-Cross asks for when a vertex shader writes gl_Layer. (Not the older AMD_vertex_shader_layer.)
         m_info.layerFromVertexShader = HasGLExtension("GL_ARB_shader_viewport_layer_array");
         m_info.layerExtension = m_info.layerFromVertexShader ? "GL_ARB_shader_viewport_layer_array" : "";
