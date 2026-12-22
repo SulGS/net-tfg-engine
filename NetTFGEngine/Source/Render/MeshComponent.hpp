@@ -23,6 +23,9 @@ public:
 	// instance in a batched draw, as uInstanceParams0/1 otherwise. Lets meshes sharing one Material differ (the laser
 	// beams' power/warning/flash) and still be drawn in one call.
 	glm::vec4 instanceParams[2] = { glm::vec4(0.0f), glm::vec4(0.0f) };
+	// Skinned / morphed glb (Render/MeshDeform.hpp): the entity whose SkeletonComponent poses it. NULL_ENTITY = this
+	// entity's own. Clothes, armour or hair skinned to a body point at the body's entity.
+	Entity skeleton = NULL_ENTITY;
     MeshComponent() : mesh(nullptr), enabled(true), castShadows(true) {}
     MeshComponent(Mesh* m) : mesh(m), enabled(true), castShadows(true) {}
 };

@@ -90,6 +90,8 @@ struct MeshBuffer {
     // RenderSystem::TransparentPass, not in the opaque passes).
     bool      hasMaskedSubMesh = false;
     bool      hasBlendSubMesh = false;
+    // Skinning and morph targets (Render/MeshDeform.hpp), for glbs with skins, morph targets or animations; null otherwise.
+    std::shared_ptr<struct MeshDeformData> deform;
 };
 
 
@@ -165,16 +167,35 @@ public:
         if (existing != binNameToId.end() && !bins[existing->second].data.empty())
             return true;
 
+        uint32_t binId;
         if (existing != binNameToId.end()) {
             // Re-loading a previously unloaded bin: overwrite its reserved
             // slot instead of appending a new one, so its binId (and every
             // assetIndex entry pointing at it) stays valid.
-            bins[existing->second] = std::move(bin);
+            binId = existing->second;
+            bins[binId] = std::move(bin);
         }
         else {
-            uint32_t binId = static_cast<uint32_t>(bins.size());
+            binId = static_cast<uint32_t>(bins.size());
             binNameToId[binFile] = binId;
             bins.push_back(std::move(bin));
+        }
+
+        // A bin is self-describing: its own assets that assets.idx doesn't list (a bin packed separately: tests, extra
+        // content) become loadable from it. Ones the index has keep the index's location.
+        {
+            const uint8_t* table = bins[binId].data.data() + 12;
+            for (uint32_t i = 0; i < entryCount; ++i) {
+                uint64_t e[4];
+                std::memcpy(e, table + static_cast<size_t>(i) * 32, sizeof(e));
+                if (assetIndex.find(e[0]) != assetIndex.end()) continue;
+                AssetLocation loc;
+                loc.offset = e[1];
+                loc.size = e[2];
+                loc.rawSize = e[3];
+                loc.binId = binId;
+                assetIndex.emplace(e[0], loc);
+            }
         }
 
         Debug::Info("AssetManager") << "Loaded bin: " << binFile << "\n";

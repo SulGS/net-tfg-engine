@@ -31,7 +31,8 @@ namespace RenderLayouts
     // Every program a mesh is drawn with, the engine's and the game's.
     rhi::ProgramLayout   MeshProgram();
 
-    // Vertex of a MeshBuffer (binding 0), and the same plus one InstancedVariant::Instance per instance.
+    // Vertex of a MeshBuffer (binding 0; binding 1 = the same layout for last frame's position, location 4), and the same
+    // plus one InstancedVariant::Instance per instance.
     const rhi::VertexLayout& Mesh();
     const rhi::VertexLayout& MeshInstanced();
 

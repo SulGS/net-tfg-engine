@@ -30,6 +30,21 @@ namespace
             vec2 uv;
             if (z > 1e5 || !Previous(px, textureSize(uInputTex, 0), uv)) return result;
 
+            // How much the depth changes from one texel to the next here: a surface at a grazing angle changes a lot,
+            // so the history texels around the point differ from it by that much while still being the same surface.
+            ivec2 last = textureSize(uInputTex, 0) - 1;
+            float slope = 0.0;
+            for (int i = 0; i < 4; ++i)
+            {
+                ivec2 q  = clamp(px + ivec2(i == 0 ? 1 : i == 1 ? -1 : 0, i == 2 ? 1 : i == 3 ? -1 : 0), ivec2(0), last);
+                float zq = -texelFetch(uLinearDepthTex, q, 0).r;
+                if (zq < 1e5) slope = max(slope, abs(zq - z));
+            }
+            // Same surface: within 1.5% + 2 cm (the camera or the thing moving towards the view in a frame), plus that slope
+            // over the up to 1.5 texels between the point and a tap. Not the 5% + 2 cm it was (16 cm at 3 m): a limb
+            // passes a few cm in front of the body, and in what it uncovers the history had the limb's occlusion.
+            float tolerance = 0.015 * z + 0.02 + 1.5 * slope;
+
             // The 4 texels around, each only if it was the same surface: bilinear by hand, so an edge doesn't bleed.
             vec2  size = vec2(textureSize(uHistoryTex, 0));
             vec2  pos  = uv * size - 0.5;
@@ -41,10 +56,21 @@ namespace
             {
                 vec2  h = texelFetch(uHistoryTex, clamp(p0 + ivec2(x, y), ivec2(0), ivec2(size) - 1), 0).rg;
                 float w = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
-                w *= step(abs(h.g - z), 0.05 * z + 0.02);   // the camera hardly moves in a frame
+                w *= step(abs(h.g - z), tolerance);   // the camera and things hardly move in a frame
                 sum += h.r * w; wsum += w;
             }
-            if (wsum > 0.05) result.r = mix(sum / wsum, now, 0.1);
+            // And only within what is around here now (as the colour one): the occlusion on a surface changes when what
+            // occludes it moves (the gap between the legs sliding along a thigh), and what still gets past the depth test
+            // (a limb touching the body) too; the old value would trail behind as dark streaks for the next ~10 frames.
+            // No margin: the input is already blurred over the noise tile, any slack shows as faint streaks.
+            float lo = now, hi = now;
+            for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x)
+            {
+                float c = texelFetch(uInputTex, clamp(px + ivec2(x, y), ivec2(0), last), 0).r;
+                lo = min(lo, c); hi = max(hi, c);
+            }
+            if (wsum > 0.05) result.r = mix(clamp(sum / wsum, lo, hi), now, 0.1);
             return result;
         }
     )GLSL";

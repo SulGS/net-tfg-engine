@@ -90,13 +90,53 @@ Mesh::Mesh(const std::string& meshName,
 
 Mesh::~Mesh()
 {
+    rhi::Release(m_deform[0]);
+    rhi::Release(m_deform[1]);
 	AssetManager::instance().unloadAsset<MeshBuffer>(this->meshName);
 }
 
-static void BindGeometry(const MeshBuffer& buffer)
+rhi::Buffer Mesh::beginDeform(bool cpu)
+{
+    const MeshDeformData* df = deformData();
+    if (!df || df->vertexCount == 0) return {};
+    if (cpu != m_deformCpu) {   // the path changed (a new device): start over
+        rhi::Release(m_deform[0]);
+        rhi::Release(m_deform[1]);
+        m_deformFrame = m_prevDeformFrame = 0;
+        m_deformCpu = cpu;
+    }
+    // The other buffer becomes this frame's; the current one is now the previous frame's.
+    if (m_deformFrame != 0 && m_deformFrame != s_frame) {
+        m_deformCurrent = 1 - m_deformCurrent;
+        m_prevDeformFrame = m_deformFrame;
+    }
+    rhi::Buffer& b = m_deform[m_deformCurrent];
+    if (!b) {
+        const size_t bytes = static_cast<size_t>(df->vertexCount) * sizeof(Vertex);
+        b = rhi::D().CreateBuffer(bytes, rhi::BufferVertex | (cpu ? 0u : rhi::BufferStorage),
+            cpu ? rhi::BufferMemory::Static : rhi::BufferMemory::GpuOnly, nullptr, "MeshDeformed");
+    }
+    m_deformFrame = s_frame;
+    return b;
+}
+
+void Mesh::endDeform(const glm::vec3& center, float radius)
+{
+    m_deformCenter = center;
+    m_deformRadius = radius;
+}
+
+rhi::Buffer Mesh::previousVertices() const
+{
+    const rhi::Buffer other = m_deform[1 - m_deformCurrent];
+    return other && m_prevDeformFrame + 1 == s_frame ? other : m_deform[m_deformCurrent];
+}
+
+static void BindGeometry(const MeshBuffer& buffer, rhi::Buffer vertices, rhi::Buffer previous)
 {
     rhi::Device& d = rhi::D();
-    d.SetVertexBuffer(0, buffer.VBO);
+    d.SetVertexBuffer(0, vertices);
+    d.SetVertexBuffer(1, previous);
     d.SetIndexBuffer(buffer.EBO, rhi::IndexType::UInt32);
 }
 
@@ -113,14 +153,16 @@ static void DrawSubMeshes(const MeshBuffer& buffer, Mesh::SubMeshFilter filter, 
 void Mesh::draw(SubMeshFilter filter) const
 {
     if (!buffer) return;
-    BindGeometry(*buffer);
+    if (isDeformed()) BindGeometry(*buffer, m_deform[m_deformCurrent], previousVertices());
+    else              BindGeometry(*buffer, buffer->VBO, buffer->VBO);
     DrawSubMeshes(*buffer, filter, 1);
 }
 
 void Mesh::drawInstanced(const rhi::BufferSlice& instances, int count, SubMeshFilter filter) const
 {
     if (!buffer || count <= 0) return;
-    BindGeometry(*buffer);
+    if (isDeformed()) BindGeometry(*buffer, m_deform[m_deformCurrent], previousVertices());
+    else              BindGeometry(*buffer, buffer->VBO, buffer->VBO);
     rhi::D().SetVertexBuffer(InstancedVariant::kBindingIndex, instances);
     DrawSubMeshes(*buffer, filter, count);
 }

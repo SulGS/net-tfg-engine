@@ -239,7 +239,7 @@ void RenderSystem::GBufferPass(EntityManager::Query<MeshComponent, Transform>& m
         // An alpha-tested (MASK) submesh needs the discard, which only the masked pipeline has (see the shader): such
         // meshes go one by one, never into the instanced batch.
         const bool masked = meshC->mesh->hasMaskedSubMesh() && m_gbufferPipeMasked;
-        if (!masked && prevModel == model && m_gbufferPipeInstanced && meshC->mesh->geometry()) {
+        if (!masked && prevModel == model && m_gbufferPipeInstanced && meshC->mesh->geometry() && !meshC->mesh->isDeformed()) {
             still.push_back({ meshC, model });
             continue;
         }
@@ -312,7 +312,7 @@ void RenderSystem::CollectLightsPass(EntityManager& em, const glm::vec3& cameraP
     auto lightQuery = em.CreateQuery<PointLightComponent, Transform>();
     for (auto [entity, light, xform] : lightQuery) {
         if (light->intensity <= 0.0f || light->radius <= 0.0f) continue;
-        const glm::vec3 pos = xform->getPosition();
+        const glm::vec3 pos = xform->getWorldPosition();
         Lit l;
         l.entity = entity;
         l.gpu.posRadius = glm::vec4(pos, light->radius);
@@ -325,7 +325,7 @@ void RenderSystem::CollectLightsPass(EntityManager& em, const glm::vec3& cameraP
     auto groupQuery = em.CreateQuery<PointLightGroupComponent, Transform>();
     for (auto [entity, group, xform] : groupQuery) {
         if (group->intensity <= 0.0f || group->radius <= 0.0f) continue;
-        const glm::vec3 base = xform->getPosition();
+        const glm::vec3 base = xform->getWorldPosition();
         for (const glm::vec3& offset : group->offsets) {
             const glm::vec3 pos = base + offset;
             Lit l;
@@ -423,10 +423,10 @@ void RenderSystem::ShadowPass(EntityManager& em, EntityManager::Query<MeshCompon
             const Entity entity = m_lightBufEntities[idx];
             if (entity == 0) continue;   // a PointLightGroupComponent light: never shadowed
             const PointLightComponent* light = em.GetComponent<PointLightComponent>(entity);
-            const Transform* xform = em.GetComponent<Transform>(entity);
+            Transform* xform = em.GetComponent<Transform>(entity);
             if (!light || !xform) continue;
             if (!light->castShadows || light->intensity <= 0.0f || light->radius <= 0.0f) continue;
-            const glm::vec3 pos = xform->getPosition();
+            const glm::vec3 pos = xform->getWorldPosition();
             if (!sphereVisible(pos, light->radius)) continue;
             const glm::vec3 d = pos - cameraPos;
             candidates.push_back(Candidate{ idx, light, pos, glm::dot(d, d) });
@@ -1014,6 +1014,18 @@ bool RenderSystem::TransparentPass(EntityManager::Query<MeshComponent, Transform
         if (mat && mat->bind(m_passTransparent, DrawBlock(d.model, view, projection, d.meshC->instanceParams)))
             d.meshC->mesh->draw(Mesh::SubMeshFilter::Blend);
     }
+    rhi::D().EndRenderPass();
+    return true;
+}
+
+bool RenderSystem::SpritePass(EntityManager& em, const glm::vec3& cameraPos)
+{
+    if (!m_sprites.Gather(em, m_ctx)) return false;
+    rhi::RenderPassDesc pass = ScenePass("Sprites");
+    pass.reads = LightingReads(false);   // lit sprites shade like transparent meshes
+    rhi::D().BeginRenderPass(pass);
+    BindLightingInputs(false, cameraPos);
+    m_sprites.Draw(m_ctx, m_passTransparent);
     rhi::D().EndRenderPass();
     return true;
 }

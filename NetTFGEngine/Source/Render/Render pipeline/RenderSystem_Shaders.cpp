@@ -496,6 +496,7 @@ void RenderSystem::CompileGBufferShader()
         layout(location = 1) in vec3 aNormal;
         layout(location = 2) in vec2 aUV;
         layout(location = 3) in vec4 aTangent;
+        layout(location = 4) in vec3 aPrevPos;   // last frame's position: differs from aPos on skinned meshes
 
 layout(set = 2, binding = 0, std140) uniform Pass {   // PassUniforms::GBuffer
     mat4  uViewProjection;            // instanced program
@@ -524,7 +525,7 @@ layout(set = 2, binding = 0, std140) uniform Pass {   // PassUniforms::GBuffer
             vUV         = aUV;
             gl_Position = uModelViewProjection * vec4(aPos, 1.0);
             vCurrClip   = gl_Position;
-            vPrevClip   = uPrevModelViewProjection * vec4(aPos, 1.0);
+            vPrevClip   = uPrevModelViewProjection * vec4(aPrevPos, 1.0);
         }
     )GLSL";
 

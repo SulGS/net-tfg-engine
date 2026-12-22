@@ -13,6 +13,7 @@ namespace
         glm::vec3 tint; float saturation;
         float contrast, vignette, vignetteRadius, grain;
         float aberration, lutStrength, lutSize, grainSeed;
+        int32_t displayReferred; float pad[3];
     };
 
     const char* const kFrag = R"GLSL(
@@ -33,6 +34,7 @@ namespace
             float uSaturation;
             float uContrast, uVignette, uVignetteRadius, uGrain;
             float uAberration, uLutStrength, uLutSize, uGrainSeed;
+            int   uDisplayReferred;   // PostProcessComponent::displayReferred: no curve, exact sRGB
         };
 
         vec3 FilmicCurve(vec3 x)
@@ -88,14 +90,21 @@ namespace
             }
 
             vec3 mapped;
-            if (uFilmicEnabled) {
-                vec3 whiteScale = vec3(1.0) / FilmicCurve(vec3(uW));
-                mapped = FilmicCurve(hdrColor) * whiteScale;
+            if (uDisplayReferred != 0) {
+                // The scene's values are display colours already (2D): clipped, then the exact sRGB encoding, so an
+                // image's pixels come out as they were. The gamma setting still shifts it away from 2.2 if changed.
+                vec3 c = clamp(hdrColor, 0.0, 1.0);
+                mapped = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+                if (abs(uGamma - 2.2) > 0.001) mapped = pow(mapped, vec3(2.2 / uGamma));
             } else {
-                mapped = hdrColor / (hdrColor + vec3(1.0));
+                if (uFilmicEnabled) {
+                    vec3 whiteScale = vec3(1.0) / FilmicCurve(vec3(uW));
+                    mapped = FilmicCurve(hdrColor) * whiteScale;
+                } else {
+                    mapped = hdrColor / (hdrColor + vec3(1.0));
+                }
+                mapped = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / uGamma));
             }
-
-            mapped = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / uGamma));
 
             // Display space, what image editors export. The lookup aims at texel centres.
             if (uLutStrength > 0.0)
@@ -193,6 +202,7 @@ void Tonemapper::Execute(const FrameContext& ctx, const PostProcessComponent& po
     c.lutStrength = lut ? post.lutStrength : 0.0f;
     c.lutSize = static_cast<float>(std::max(m_lutSize, 1));
     c.grainSeed = static_cast<float>(ctx.frame % 256) * 17.0f;
+    c.displayReferred = post.displayReferred ? 1 : 0;
 
     using E = rhi::BindEntry;
     PassUtils::Fullscreen(ctx.quad, "Tonemap", target, m_pipe,

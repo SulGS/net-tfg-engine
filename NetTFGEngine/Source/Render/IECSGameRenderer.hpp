@@ -9,6 +9,9 @@
 #include "Mesh.hpp"
 #include "MeshComponent.hpp"
 #include "Render/Render pipeline/RenderSystem.hpp"
+#include "Animation/AnimationSystem.hpp"
+#include "Animation/AnimationComponents.hpp"
+#include "Render/Sprites/SpriteComponent.hpp"
 #include "Render/Particles/ParticleSystem.hpp"
 #include "Render/Particles/ParticleEmitterComponent.hpp"
 #include "Render/Particles/ParticlePresets.hpp"
@@ -353,6 +356,8 @@ private:
         world.GetEntityManager().RegisterComponentType<AudioListenerComponent>();
 
         world.GetEntityManager().RegisterComponentType<ParticleEmitterComponent>();
+        // Skeletons, animators, IK and sprites (Animation/, Render/Sprites/).
+        AnimationSystem::RegisterComponents(world.GetEntityManager());
 
         DebugOverlay::Register(world.GetEntityManager());
 
@@ -364,6 +369,8 @@ private:
         DebugOverlay::Build(world.GetEntityManager());
         world.AddSystem(std::make_unique<DebugOverlaySystem>());
 
+        // Before the camera: a camera that hangs from an animated bone follows it this frame.
+        world.AddSystem(std::make_unique<AnimationSystem>());
         world.AddSystem(std::make_unique<CameraSystem>());
         world.AddSystem(std::make_unique<ParticleSystem>());
         world.AddSystem(std::make_unique<RenderSystem>());

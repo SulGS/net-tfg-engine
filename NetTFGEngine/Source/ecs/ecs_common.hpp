@@ -109,12 +109,65 @@ public:
 
     const glm::vec3& getScale() const { return scale; }
 
-    const glm::mat4& getModelMatrix() {
+    // Position, rotation and scale relative to the parent (or the world, without one).
+    const glm::mat4& getLocalMatrix() {
         if (dirty) {
             updateModelMatrix();
             dirty = false;
         }
         return modelMatrix;
+    }
+
+    // Where the entity is in the WORLD: the local matrix, or under a parent the parent's world matrix (and bone, see
+    // setParent) times it, as TransformHierarchy::Update last computed it.
+    const glm::mat4& getModelMatrix() {
+        if (parent == NULL_ENTITY) return getLocalMatrix();
+        return worldMatrix;
+    }
+    glm::vec3 getWorldPosition() { return glm::vec3(getModelMatrix()[3]); }
+
+    // HIERARCHY. Under a parent, position/rotation/scale are relative to it: the entity follows it (a weapon in a hand,
+    // a hat on a head, the parts of a vehicle). `bone` >= 0 attaches it to that bone of the parent's skeleton
+    // (SkeletonComponent::FindBone) instead of to the parent itself. NULL_ENTITY detaches it: its local values become
+    // world values again. TransformHierarchy::Attach does the same keeping the entity where it is in the world.
+    // TransformHierarchy::Update (called by the render loop and by TransformHierarchySystem) brings the world matrices
+    // up to date; until then a newly parented entity reads its local matrix as its world one.
+    void setParent(Entity newParent, int bone = -1) {
+        parent = newParent;
+        parentBone = newParent == NULL_ENTITY ? -1 : bone;
+        worldMatrix = getLocalMatrix();
+    }
+    Entity getParent() const { return parent; }
+    int    getParentBone() const { return parentBone; }
+
+    // TransformHierarchy only.
+    void setWorldMatrix(const glm::mat4& world) { worldMatrix = world; }
+
+    // Position, rotation and scale (local) taken from a matrix: translation * rotation * scale, no shear. A negative
+    // determinant (mirroring) goes into the X scale.
+    void setFromMatrix(const glm::mat4& m) {
+        glm::vec3 c0(m[0]), c1(m[1]), c2(m[2]);
+        glm::vec3 s(glm::length(c0), glm::length(c1), glm::length(c2));
+        if (glm::dot(glm::cross(c0, c1), c2) < 0.0f) s.x = -s.x;
+        if (s.x != 0.0f) c0 /= s.x;
+        if (s.y != 0.0f) c1 /= s.y;
+        if (s.z != 0.0f) c2 /= s.z;
+        // R = Rx(a) * Ry(b) * Rz(c), the order of updateModelMatrix. glm is column-major: m[col][row].
+        float a, b, c;
+        const float sb = glm::clamp(c2.x, -1.0f, 1.0f);
+        b = std::asin(sb);
+        if (std::abs(sb) < 0.9999f) {
+            a = std::atan2(-c2.y, c2.z);
+            c = std::atan2(-c1.x, c0.x);
+        }
+        else {   // gimbal lock: X and Z turn about the same axis
+            a = std::atan2(c0.y, c1.y);
+            c = 0.0f;
+        }
+        position = glm::vec3(m[3]);
+        rotation = glm::degrees(glm::vec3(a, b, c));
+        scale = s;
+        dirty = true;
     }
 
 private:
@@ -124,6 +177,10 @@ private:
     glm::mat4 modelMatrix;
     bool dirty;
 
+    Entity    parent = NULL_ENTITY;
+    int       parentBone = -1;
+    glm::mat4 worldMatrix{ 1.0f };
+
     void updateModelMatrix() {
         modelMatrix = glm::mat4(1.0f);
         modelMatrix = glm::translate(modelMatrix, position);
@@ -131,6 +188,111 @@ private:
         modelMatrix = glm::rotate(modelMatrix, glm::radians(rotation.y), glm::vec3(0, 1, 0));
         modelMatrix = glm::rotate(modelMatrix, glm::radians(rotation.z), glm::vec3(0, 0, 1));
         modelMatrix = glm::scale(modelMatrix, scale);
+    }
+};
+
+// World matrices of the entities that have a parent (Transform::setParent).
+namespace TransformHierarchy
+{
+    // Matrix of bone `bone` of `entity`'s skeleton relative to the entity (its model space). The animation module
+    // (client) registers it; without one, an entity attached to a bone follows its parent as a whole.
+    using BoneResolver = bool (*)(EntityManager& em, Entity entity, int bone, glm::mat4& boneModel);
+    inline BoneResolver& Resolver() { static BoneResolver r = nullptr; return r; }
+    inline void SetBoneResolver(BoneResolver r) { Resolver() = r; }
+
+    // Parent's world matrix times its bone's, i.e. the space a child's local values are in.
+    inline bool ParentSpace(EntityManager& em, Entity parent, int bone, glm::mat4& out)
+    {
+        Transform* p = em.GetComponent<Transform>(parent);
+        if (!p) return false;
+        out = p->getModelMatrix();
+        glm::mat4 boneModel(1.0f);
+        if (bone >= 0 && Resolver() && Resolver()(em, parent, bone, boneModel)) out = out * boneModel;
+        return true;
+    }
+
+    // Every parented entity's world matrix, parents before children. Cheap with none. A child whose parent is gone is
+    // detached where it is (its world values become its local ones); a cycle is broken the same way.
+    inline void Update(EntityManager& em)
+    {
+        // Capacity reused. Per thread: the logic and render worlds may update at the same time.
+        thread_local std::vector<Entity> children;
+        thread_local std::vector<uint8_t> state;     // per entity id: 0 to do, 1 in progress, 2 done
+        children.clear();
+        auto query = em.CreateQuery<Transform>();
+        for (auto [e, t] : query)
+            if (t->getParent() != NULL_ENTITY) children.push_back(e);
+        if (children.empty()) return;
+
+        Entity maxId = 0;
+        for (Entity e : children) maxId = std::max(maxId, e);
+        state.assign(static_cast<size_t>(maxId) + 1, 0);
+
+        // Iterative depth-first: the chain up to the first resolved ancestor, then down it.
+        thread_local std::vector<Entity> chain;
+        for (Entity start : children) {
+            if (state[start] == 2) continue;
+            chain.clear();
+            // Up from `start` to the first entity that is a root or already resolved (every parented entity is in
+            // `children`, so its id fits in `state`).
+            Entity e = start;
+            while (true) {
+                Transform* t = em.GetComponent<Transform>(e);
+                if (!t || t->getParent() == NULL_ENTITY || state[e] == 2) break;
+                if (state[e] == 1) {   // cycle: cut it here
+                    t->setFromMatrix(t->getModelMatrix());
+                    t->setParent(NULL_ENTITY);
+                    break;
+                }
+                state[e] = 1;
+                chain.push_back(e);
+                e = t->getParent();
+            }
+            // Back down it, parents first.
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                Transform* t = em.GetComponent<Transform>(*it);
+                if (!t) continue;
+                glm::mat4 space;
+                if (t->getParent() != NULL_ENTITY && ParentSpace(em, t->getParent(), t->getParentBone(), space)) {
+                    t->setWorldMatrix(space * t->getLocalMatrix());
+                }
+                else if (t->getParent() != NULL_ENTITY) {   // parent destroyed: stay where it was
+                    const glm::mat4 world = t->getModelMatrix();
+                    t->setParent(NULL_ENTITY);
+                    t->setFromMatrix(world);
+                }
+                if (*it < state.size()) state[*it] = 2;
+            }
+            if (start < state.size()) state[start] = 2;
+        }
+    }
+
+    // setParent keeping the child where it is in the world (keepWorld), or with its local values as they are.
+    inline bool Attach(EntityManager& em, Entity child, Entity parent, int bone = -1, bool keepWorld = true)
+    {
+        Transform* t = em.GetComponent<Transform>(child);
+        if (!t || child == parent) return false;
+        const glm::mat4 world = t->getModelMatrix();
+        if (parent == NULL_ENTITY) {
+            t->setParent(NULL_ENTITY);
+            if (keepWorld) t->setFromMatrix(world);
+            return true;
+        }
+        glm::mat4 space;
+        if (!ParentSpace(em, parent, bone, space)) return false;
+        if (keepWorld) t->setFromMatrix(glm::inverse(space) * world);
+        t->setParent(parent, bone);
+        t->setWorldMatrix(space * t->getLocalMatrix());
+        return true;
+    }
+}
+
+// Keeps the world matrices of parented entities current. RenderSystem updates them itself before drawing; a logic world
+// that uses parents (and reads world positions) adds this system before the systems that need them.
+class TransformHierarchySystem : public ISystem {
+public:
+    void Update(EntityManager& entityManager, std::vector<EventEntry>&, bool, float) override {
+        TransformHierarchy::Update(entityManager);
     }
 };
 
@@ -253,6 +415,11 @@ struct PostProcessComponent : public IComponent {
     float vignetteRadius = 0.5f;        // ...from this far out (0 = the centre, 1 = the corner)
     float chromaticAberration = 0.0f;
     float grain = 0.0f;
+
+    // The scene holds display colours, not light (2D games, sprites, UI-like scenes): no tonemapping curve, the exact
+    // sRGB encoding instead, so an image's pixels reach the screen unchanged (with the player's brightness at 100 %).
+    // Bloom and the grading above still apply if set.
+    bool displayReferred = false;
 };
 
 // An image projected onto the opaque surfaces inside a box: burns, marks, signs, puddles... (Render pipeline/Passes/
@@ -503,7 +670,7 @@ public:
         for (auto [entity, camera, transform] : query) {
 
             if (camera && transform) {
-                glm::vec3 position = transform->getPosition();
+                glm::vec3 position = transform->getWorldPosition();   // a camera may hang from something
                 glm::vec3 target = camera->getTarget();
                 glm::vec3 up = camera->getUp();
 

@@ -594,7 +594,7 @@ void RenderSystem::EnvironmentPass(EntityManager& em, EntityManager::Query<MeshC
                 m_envProbeLimitWarned = true;
                 break;
             }
-            probes.push_back({ entity, probe, xf->getPosition() });
+            probes.push_back({ entity, probe, xf->getWorldPosition() });
         }
     }
 

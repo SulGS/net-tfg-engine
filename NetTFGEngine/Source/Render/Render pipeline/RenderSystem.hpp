@@ -30,6 +30,8 @@
 #include "Passes/OcclusionCuller.hpp"
 #include "Passes/ScreenSpaceGI.hpp"
 #include "Passes/DecalPass.hpp"
+#include "Passes/SkinningPass.hpp"
+#include "Passes/SpriteRenderer.hpp"
 #include "Render/RenderLayouts.hpp"
 #include <glm/gtc/type_ptr.hpp>
 #include <vector>
@@ -268,6 +270,10 @@ private:
     int                 m_occludedCount = 0;     // meshes left out of this frame
     ScreenSpaceGI       m_ssgi;
     DecalPass           m_decals;
+    SkinningPass        m_skinning;
+    SpriteRenderer      m_sprites;
+    // Sprites over the finished opaque scene (after the transparent meshes). False if none were drawn.
+    bool SpritePass(EntityManager& em, const glm::vec3& cameraPos);
     void ScreenSpaceGIPass();
     float        m_contactShadowLength = 0.0f;   // the directional light's (CollectLightsPass)
     bool         m_hideAO = false;               // stage dump: shade as if there were no AO

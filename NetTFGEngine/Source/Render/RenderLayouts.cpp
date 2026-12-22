@@ -66,8 +66,11 @@ const rhi::VertexLayout& Mesh()
             { 1, 0, rhi::VertexFormat::Float3, static_cast<uint32_t>(offsetof(Vertex, normal)) },
             { 2, 0, rhi::VertexFormat::Float2, static_cast<uint32_t>(offsetof(Vertex, uv)) },
             { 3, 0, rhi::VertexFormat::Float4, static_cast<uint32_t>(offsetof(Vertex, tangent)) },   // w = bitangent handedness
+            // Last frame's position (binding 1): the same buffer for a rigid mesh, the previous skinning result for a
+            // deformed one (MeshDeform.hpp). Only the engine's GBuffer shader reads it, for the object's velocity.
+            { 4, 1, rhi::VertexFormat::Float3, static_cast<uint32_t>(offsetof(Vertex, position)) },
         },
-        { { 0, static_cast<uint32_t>(sizeof(Vertex)), false } }
+        { { 0, static_cast<uint32_t>(sizeof(Vertex)), false }, { 1, static_cast<uint32_t>(sizeof(Vertex)), false } }
     };
     return layout;
 }

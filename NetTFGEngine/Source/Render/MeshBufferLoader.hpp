@@ -19,6 +19,12 @@
 #include "Render/Render pipeline/RenderSettings.hpp"
 #include "Render/MeshSurfaces.hpp"
 #include "Render/Render pipeline/MaterialFactors.hpp"
+#include "Render/MeshDeform.hpp"
+#include "Animation/GltfScene.hpp"
+#include <memory>
+#include <map>
+#include <cstring>
+#include <glm/gtc/type_ptr.hpp>
 
 struct PreparedTexture {
     int width = 0;
@@ -50,6 +56,7 @@ struct PreparedMesh {
     std::vector<PreparedTexture> textures;
     glm::vec3 boundsCenter{ 0.0f }; // see MeshBuffer::boundsRadius
     float     boundsRadius = -1.0f;
+    std::shared_ptr<MeshDeformData> deform;   // deformable glbs (MeshDeform.hpp): CPU half filled here
 };
 
 namespace MeshBufferLoader
@@ -266,6 +273,174 @@ namespace MeshBufferLoader
         return out;
     }
 
+    // A deformable glb (MeshDeform.hpp): every primitive of every node in the scene, with its skin (or its node as the one
+    // joint) and morph targets. `addPrimitive` appends the primitive's geometry and submesh as for a static mesh.
+    template <typename AddPrimitive>
+    void PrepareDeformable(const tinygltf::Model& model, const Anim::Gltf::SceneInfo& scene, PreparedMesh& out,
+        AddPrimitive& addPrimitive)
+    {
+        auto deform = std::make_shared<MeshDeformData>();
+        std::vector<glm::uvec4> joints;     // per vertex, global joint indices
+        std::vector<glm::vec4>  weights;
+        // Morph entries per vertex: (vertex, target, dpos, dnormal, dtangent).
+        struct MorphEntry { uint32_t vertex; uint32_t target; glm::vec3 dp, dn, dt; };
+        std::vector<MorphEntry> morphs;
+
+        // Global joints: one per (skin, joint) and one per rigid node.
+        std::map<std::pair<int, int>, uint32_t> jointOf;
+        auto addJoint = [&](int skin, int index, const std::string& bone, const glm::mat4& ibm) -> uint32_t {
+            auto it = jointOf.find({ skin, index });
+            if (it != jointOf.end()) return it->second;
+            const uint32_t j = static_cast<uint32_t>(deform->jointNames.size());
+            deform->jointNames.push_back(bone);
+            deform->inverseBind.push_back(ibm);
+            jointOf.emplace(std::make_pair(skin, index), j);
+            return j;
+        };
+
+        for (size_t bone = 0; bone < scene.boneNode.size(); ++bone) {
+            const int nodeIndex = scene.boneNode[bone];
+            const tinygltf::Node& node = model.nodes[nodeIndex];
+            if (node.mesh < 0 || node.mesh >= static_cast<int>(model.meshes.size())) continue;
+            const tinygltf::Mesh& mesh = model.meshes[node.mesh];
+            const bool skinned = node.skin >= 0 && node.skin < static_cast<int>(model.skins.size());
+            const glm::mat4 global = scene.nodeGlobal[nodeIndex];
+            const glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(global)));
+
+            // Joint list of this node's skin (global indices), or the node itself.
+            std::vector<uint32_t> skinJoints;
+            if (skinned) {
+                const tinygltf::Skin& skin = model.skins[node.skin];
+                int comps = 0;
+                const std::vector<float> ibm = Anim::Gltf::ReadFloats(model, skin.inverseBindMatrices, comps);
+                for (size_t j = 0; j < skin.joints.size(); ++j) {
+                    glm::mat4 m(1.0f);
+                    if (comps == 16 && (j + 1) * 16 <= ibm.size())
+                        for (int k = 0; k < 16; ++k) glm::value_ptr(m)[k] = ibm[j * 16 + k];
+                    const int jn = skin.joints[j];
+                    const int jb = jn >= 0 && jn < static_cast<int>(scene.nodeBone.size()) ? scene.nodeBone[jn] : -1;
+                    skinJoints.push_back(addJoint(node.skin, static_cast<int>(j), jb >= 0 ? scene.boneNames[jb] : std::string(), m));
+                }
+                deform->skinned = true;
+            }
+            else {
+                skinJoints.push_back(addJoint(-1, nodeIndex, scene.boneNames[bone], glm::inverse(global)));
+                deform->skinned = true;   // rigid parts move with their node
+            }
+
+            for (const tinygltf::Primitive& prim : mesh.primitives) {
+                size_t first = 0, count = 0;
+                if (!addPrimitive(prim, first, count)) continue;
+                joints.resize(first + count, glm::uvec4(0));
+                weights.resize(first + count, glm::vec4(0.0f));
+
+                if (skinned) {
+                    int jc = 0, wc = 0;
+                    const auto jIt = prim.attributes.find("JOINTS_0"), wIt = prim.attributes.find("WEIGHTS_0");
+                    const std::vector<float> jv = jIt != prim.attributes.end() ? Anim::Gltf::ReadFloats(model, jIt->second, jc) : std::vector<float>{};
+                    const std::vector<float> wv = wIt != prim.attributes.end() ? Anim::Gltf::ReadFloats(model, wIt->second, wc) : std::vector<float>{};
+                    for (size_t i = 0; i < count; ++i) {
+                        glm::uvec4 J(0);
+                        glm::vec4 W(0.0f);
+                        if (jc == 4 && wc == 4 && (i + 1) * 4 <= jv.size() && (i + 1) * 4 <= wv.size())
+                            for (int k = 0; k < 4; ++k) {
+                                const size_t local = static_cast<size_t>(jv[i * 4 + k]);
+                                J[k] = local < skinJoints.size() ? skinJoints[local] : 0;
+                                W[k] = wv[i * 4 + k];
+                            }
+                        const float sum = W.x + W.y + W.z + W.w;
+                        if (sum > 1e-6f) W /= sum; else { W = glm::vec4(1, 0, 0, 0); J = glm::uvec4(skinJoints.empty() ? 0 : skinJoints[0]); }
+                        joints[first + i] = J;
+                        weights[first + i] = W;
+                    }
+                }
+                else {
+                    // Rigid: the rest pose is the node's place in the scene.
+                    for (size_t i = 0; i < count; ++i) {
+                        Vertex& v = out.vertices[first + i];
+                        v.position = glm::vec3(global * glm::vec4(v.position, 1.0f));
+                        v.normal = glm::normalize(normalMatrix * v.normal);
+                        v.tangent = glm::vec4(glm::normalize(glm::mat3(global) * glm::vec3(v.tangent)), v.tangent.w);
+                        joints[first + i] = glm::uvec4(skinJoints[0], 0, 0, 0);
+                        weights[first + i] = glm::vec4(1, 0, 0, 0);
+                    }
+                }
+
+                // Morph targets of this primitive: target k of the mesh is the global node.mesh offset + k.
+                const int base = node.mesh < static_cast<int>(scene.morphOffsets.size()) ? scene.morphOffsets[node.mesh] : 0;
+                for (size_t k = 0; k < prim.targets.size(); ++k) {
+                    std::vector<float> dp, dn, dt;
+                    int c = 0;
+                    auto read = [&](const char* attr, std::vector<float>& dst) {
+                        auto it = prim.targets[k].find(attr);
+                        if (it != prim.targets[k].end()) { dst = Anim::Gltf::ReadFloats(model, it->second, c); if (c != 3) dst.clear(); }
+                    };
+                    read("POSITION", dp);
+                    read("NORMAL", dn);
+                    read("TANGENT", dt);
+                    for (size_t i = 0; i < count; ++i) {
+                        MorphEntry e;
+                        e.vertex = static_cast<uint32_t>(first + i);
+                        e.target = static_cast<uint32_t>(base + static_cast<int>(k));
+                        e.dp = (i + 1) * 3 <= dp.size() ? glm::vec3(dp[i * 3], dp[i * 3 + 1], dp[i * 3 + 2]) : glm::vec3(0.0f);
+                        e.dn = (i + 1) * 3 <= dn.size() ? glm::vec3(dn[i * 3], dn[i * 3 + 1], dn[i * 3 + 2]) : glm::vec3(0.0f);
+                        e.dt = (i + 1) * 3 <= dt.size() ? glm::vec3(dt[i * 3], dt[i * 3 + 1], dt[i * 3 + 2]) : glm::vec3(0.0f);
+                        if (!skinned) { e.dp = glm::mat3(global) * e.dp; e.dn = normalMatrix * e.dn; e.dt = glm::mat3(global) * e.dt; }
+                        if (glm::dot(e.dp, e.dp) + glm::dot(e.dn, e.dn) + glm::dot(e.dt, e.dt) > 1e-14f) morphs.push_back(e);
+                    }
+                }
+            }
+        }
+
+        const size_t n = out.vertices.size();
+        joints.resize(n, glm::uvec4(0));
+        weights.resize(n, glm::vec4(1, 0, 0, 0));
+        deform->vertexCount = static_cast<uint32_t>(n);
+        deform->morphCount = static_cast<uint32_t>(scene.morphNames.size());
+        deform->morphNames = scene.morphNames;
+        if (deform->jointNames.empty()) deform->skinned = false;
+
+        // Bounds help: where each joint rests and how far its vertices reach.
+        const size_t jointCount = deform->jointNames.size();
+        deform->jointBindPosition.resize(jointCount);
+        deform->jointRadius.assign(jointCount, 0.0f);
+        for (size_t j = 0; j < jointCount; ++j) deform->jointBindPosition[j] = glm::vec3(glm::inverse(deform->inverseBind[j])[3]);
+        for (size_t i = 0; i < n; ++i)
+            for (int k = 0; k < 4; ++k)
+                if (weights[i][k] > 0.01f && joints[i][k] < jointCount)
+                    deform->jointRadius[joints[i][k]] = std::max(deform->jointRadius[joints[i][k]],
+                        glm::length(out.vertices[i].position - deform->jointBindPosition[joints[i][k]]));
+
+        // Packed for the GPU (and the CPU fallback).
+        deform->cpuSkin.resize(n * 6);
+        for (size_t i = 0; i < n; ++i) {
+            deform->cpuSkin[i * 6 + 0] = (joints[i].x & 0xFFFFu) | ((joints[i].y & 0xFFFFu) << 16);
+            deform->cpuSkin[i * 6 + 1] = (joints[i].z & 0xFFFFu) | ((joints[i].w & 0xFFFFu) << 16);
+            for (int k = 0; k < 4; ++k) std::memcpy(&deform->cpuSkin[i * 6 + 2 + k], &weights[i][k], 4);
+        }
+        std::stable_sort(morphs.begin(), morphs.end(), [](const MorphEntry& a, const MorphEntry& b) { return a.vertex < b.vertex; });
+        deform->cpuMorphStart.assign(n + 1, 0);
+        deform->cpuMorphData.resize(morphs.size() * 10);
+        std::vector<float> maxOffset(n, 0.0f);
+        for (size_t m = 0; m < morphs.size(); ++m) {
+            const MorphEntry& e = morphs[m];
+            ++deform->cpuMorphStart[e.vertex + 1];
+            float* d = &deform->cpuMorphData[m * 10];
+            std::memcpy(&d[0], &e.target, 4);
+            d[1] = e.dp.x; d[2] = e.dp.y; d[3] = e.dp.z;
+            d[4] = e.dn.x; d[5] = e.dn.y; d[6] = e.dn.z;
+            d[7] = e.dt.x; d[8] = e.dt.y; d[9] = e.dt.z;
+            maxOffset[e.vertex] += glm::length(e.dp);
+        }
+        for (size_t i = 0; i < n; ++i) {
+            deform->cpuMorphStart[i + 1] += deform->cpuMorphStart[i];
+            deform->maxMorphOffset = std::max(deform->maxMorphOffset, maxOffset[i]);
+        }
+        deform->cpuBase.resize(n * 12);
+        if (n) std::memcpy(deform->cpuBase.data(), out.vertices.data(), n * sizeof(Vertex));
+        out.deform = deform;
+    }
+
     // CPU half. Settings (texture base mip, compression) are read here, at prepare time.
     inline PreparedMesh PrepareMeshBuffer(const uint8_t* data, size_t size)
     {
@@ -357,15 +532,14 @@ namespace MeshBufferLoader
         std::vector<Vertex>& vertices = out.vertices;
         std::vector<uint32_t>& indices = out.indices;
 
-        // Pack all primitives into a single VBO/EBO
-        for (const auto& mesh : model.meshes) {
-            for (const auto& prim : mesh.primitives) {
+        // Appends one primitive (vertices, tangents, indices, submesh); returns its first vertex and vertex count.
+        auto addPrimitive = [&](const tinygltf::Primitive& prim, size_t& firstVertex, size_t& vertexCount) -> bool {
                 auto getPos = getAccessor(prim, "POSITION");
                 auto getNorm = getAccessor(prim, "NORMAL");
                 auto getUV = getAccessor(prim, "TEXCOORD_0");
                 auto getTan = getAccessor(prim, "TANGENT");
 
-                if (!getPos) continue;
+                if (!getPos) return false;
 
                 const auto& posAcc = model.accessors[prim.attributes.at("POSITION")];
                 const size_t vertOffset = vertices.size();
@@ -522,7 +696,21 @@ namespace MeshBufferLoader
                 }
 
                 out.subMeshes.push_back(smr);
-            }
+                firstVertex = vertOffset;
+                vertexCount = posAcc.count;
+                return true;
+        };
+
+        const Anim::Gltf::SceneInfo scene = Anim::Gltf::Analyze(model);
+        if (!scene.deformable) {
+            // Pack all primitives into a single VBO/EBO (node transforms ignored, as always for static meshes)
+            size_t first, count;
+            for (const auto& mesh : model.meshes)
+                for (const auto& prim : mesh.primitives)
+                    addPrimitive(prim, first, count);
+        }
+        else {
+            PrepareDeformable(model, scene, out, addPrimitive);
         }
 
         // Bounding sphere: centre of the AABB, radius to the farthest vertex (tighter than the AABB's half-diagonal).
@@ -623,8 +811,32 @@ namespace MeshBufferLoader
         buffer.boundsCenter = prepared.boundsCenter;
         buffer.boundsRadius = prepared.boundsRadius;
 
-        buffer.VBO = d.CreateBuffer(prepared.vertices.size() * sizeof(Vertex), rhi::BufferVertex, rhi::BufferMemory::Static,
+        // A deformable mesh's vertices are also read by the skinning compute shader.
+        // (NETTFG_CPU_SKINNING=1 forces the CPU path, to test it on a GPU that has compute.)
+        const bool skinOnGpu = prepared.deform && d.Info().compute && !std::getenv("NETTFG_CPU_SKINNING");
+        buffer.VBO = d.CreateBuffer(prepared.vertices.size() * sizeof(Vertex),
+            rhi::BufferVertex | (skinOnGpu ? rhi::BufferStorage : 0u), rhi::BufferMemory::Static,
             prepared.vertices.data(), "MeshVertices");
+        if (prepared.deform) {
+            MeshDeformData& df = *prepared.deform;
+            if (skinOnGpu) {
+                // Never empty: a storage binding needs a buffer.
+                auto make = [&](const void* data, size_t bytes, const char* name) {
+                    static const uint32_t zero[16] = {};
+                    return d.CreateBuffer(std::max<size_t>(bytes, sizeof(zero)), rhi::BufferStorage, rhi::BufferMemory::Static,
+                        bytes ? data : zero, name);
+                };
+                df.skinBuffer = make(df.cpuSkin.data(), df.cpuSkin.size() * 4, "MeshSkin");
+                df.morphStartBuffer = make(df.cpuMorphStart.data(), df.cpuMorphStart.size() * 4, "MeshMorphStart");
+                df.morphDataBuffer = make(df.cpuMorphData.data(), df.cpuMorphData.size() * 4, "MeshMorphData");
+                // The GPU has them: the CPU copies would only take memory.
+                std::vector<float>().swap(df.cpuBase);
+                std::vector<uint32_t>().swap(df.cpuSkin);
+                std::vector<uint32_t>().swap(df.cpuMorphStart);
+                std::vector<float>().swap(df.cpuMorphData);
+            }
+            buffer.deform = prepared.deform;
+        }
         buffer.EBO = d.CreateBuffer(prepared.indices.size() * sizeof(uint32_t), rhi::BufferIndex, rhi::BufferMemory::Static,
             prepared.indices.data(), "MeshIndices");
 
@@ -645,6 +857,12 @@ namespace MeshBufferLoader
         }
         rhi::Release(buffer.EBO);
         rhi::Release(buffer.VBO);
+        if (buffer.deform) {
+            rhi::Release(buffer.deform->skinBuffer);
+            rhi::Release(buffer.deform->morphStartBuffer);
+            rhi::Release(buffer.deform->morphDataBuffer);
+            buffer.deform.reset();
+        }
     }
 
     // Re-uploads a loaded mesh's textures at the current settings (base mip, compression, anisotropy) into the

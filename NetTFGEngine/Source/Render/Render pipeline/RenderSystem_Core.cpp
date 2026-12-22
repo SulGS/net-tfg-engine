@@ -61,6 +61,8 @@ void RenderSystem::Init(int screenW, int screenH, int outputW, int outputH)
     m_hiZ.Init();
     m_ssgi.Init();
     m_decals.Init();
+    m_skinning.Init();
+    m_sprites.Init();
     InitScreenQuad();
     InitEnvironment();   // renders the BRDF LUT: needs the quad and the env shaders
 }
@@ -148,6 +150,10 @@ void RenderSystem::Update(EntityManager& entityManager,
 
     entityManager.acquireMutex();
 
+    // Parented entities (and what hangs from bones) where their parents are now. AnimationSystem already did it when it
+    // runs; this covers worlds without one.
+    TransformHierarchy::Update(entityManager);
+
     auto cameraQuery = entityManager.CreateQuery<Camera, Transform>();
     for (auto [entity, camera, transform] : cameraQuery) {
         activeCamera = camera;
@@ -170,9 +176,14 @@ void RenderSystem::Update(EntityManager& entityManager,
     }
 
     glm::mat4 view = activeCamera->getViewMatrix();
-    glm::vec3 cameraPos = cameraTransform->getPosition();
+    glm::vec3 cameraPos = cameraTransform->getWorldPosition();
     BeginFrameContext(*activeCamera, view, cameraPos, deltaTime);
     const glm::mat4 projection = m_ctx.projection;   // jittered with temporal anti-aliasing
+
+    // Skinned and morphed meshes take this frame's pose before anything draws them (probe captures included).
+    Mesh::SetFrame(m_ctx.frame);
+    m_gpuTimer.Mark("Skinning");
+    m_skinning.Execute(entityManager);
 
     auto meshQuery = entityManager.CreateQuery<MeshComponent, Transform>();
     // Last frame's transient data is gone.
@@ -317,6 +328,10 @@ void RenderSystem::Update(EntityManager& entityManager,
     if (taa) m_taa.BeginReactive(m_ctx);
     const bool transparentDrew = TransparentPass(meshQuery, view, projection, cameraPos);
 
+    m_gpuTimer.Mark("Sprites");
+    const bool spritesDrew = SpritePass(entityManager, cameraPos);
+    if (spritesDrew) DumpStage("sprites", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
+
     m_gpuTimer.Mark("Particles");
     if (m_particleSystem) {
         m_particleSystem->Draw(view, projection, m_hdrColorTex, m_hdrDepthTex, m_fog.Volume(), m_fog.MaxDistance());
@@ -326,7 +341,7 @@ void RenderSystem::Update(EntityManager& entityManager,
     // The scene is finished; everything after this is the camera and the film.
     if (taa) {
         m_gpuTimer.Mark("TAA");
-        m_taa.EndReactive(m_ctx, transparentDrew || (m_particleSystem && m_particleSystem->HasVisible()));
+        m_taa.EndReactive(m_ctx, transparentDrew || spritesDrew || (m_particleSystem && m_particleSystem->HasVisible()));
         m_taa.Execute(m_ctx, rs.getTaaSharpness());
         DumpStage("taa", StageImage::HDR, m_hdrColorTex, m_screenW, m_screenH);
     }
@@ -489,6 +504,8 @@ void RenderSystem::ReleaseGPUResources()
     m_occlusion.Release();
     m_ssgi.Release();
     m_decals.Release();
+    m_skinning.Release();
+    m_sprites.Release();
     m_ctx = {};
 
     // Point / directional light shadows
